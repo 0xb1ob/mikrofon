@@ -3,7 +3,7 @@ import AVFoundation
 import SwiftUI
 
 enum Phase: Equatable {
-    case idle, recording, transcribing, cleaning, pasted, copied, issue, empty, cancelled
+    case idle, recording, transcribing, cleaning, inserted, saved, issue, empty, cancelled
 
     var busy: Bool { self == .recording || self == .transcribing || self == .cleaning }
     var label: String {
@@ -12,8 +12,8 @@ enum Phase: Equatable {
         case .recording: "Listening"
         case .transcribing: "Transcribing"
         case .cleaning: "Cleaning up"
-        case .pasted: "Pasted"
-        case .copied: "Copied"
+        case .inserted: "Inserted"
+        case .saved: "Saved"
         case .issue: "Check settings"
         case .empty: "No speech"
         case .cancelled: "Cancelled"
@@ -23,6 +23,7 @@ enum Phase: Equatable {
 
 enum SectionID: String, CaseIterable, Identifiable {
     case general = "General"
+    case delivery = "Delivery"
     case cleanup = "Cleanup"
     case dictionary = "Dictionary"
     case connection = "Connection"
@@ -30,6 +31,7 @@ enum SectionID: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: "slider.horizontal.3"
+        case .delivery: "text.cursor"
         case .cleanup: "wand.and.stars"
         case .dictionary: "text.book.closed"
         case .connection: "cable.connector"
@@ -42,6 +44,7 @@ final class Dictation: ObservableObject {
     @Published var settings: Preferences {
         didSet {
             settings.save()
+            if settings.cleanup != oldValue.cleanup { loadCleanupKey() }
             if settings.showWidget != oldValue.showWidget { onWidgetVisibility?(settings.showWidget) }
             if settings.warmUp != oldValue.warmUp && !phase.busy {
                 if settings.warmUp { prepare() } else { transcriber.cancel() }
@@ -55,6 +58,8 @@ final class Dictation: ObservableObject {
     @Published private(set) var micAccess = AVCaptureDevice.authorizationStatus(for: .audio)
     @Published private(set) var canPaste = AXIsProcessTrusted()
     @Published private(set) var hasKey = false
+    @Published private(set) var hasCleanupKey = false
+    @Published private(set) var lastPin: Clipdeck.Result?
     @Published private(set) var shortcutIssue = ""
     @Published var section = SectionID.general
     @Published var recordingShortcut = false
@@ -66,12 +71,15 @@ final class Dictation: ObservableObject {
     var resetWidget: (() -> Void)?
 
     private let mic: AudioInput
+    private let pin: @MainActor (DictationRecord) async -> Clipdeck.Result
+    var showUndelivered: ((String) -> Void)?
     private let captureFocus: @MainActor () -> Task<FocusTarget?, Never>
     private let sendOutput: @MainActor (String, FocusTarget?) async throws -> Delivery.Outcome
     private let transcriber = Transcriber()
     private lazy var hotKey = HotKey()
     private var activation = ActivationState()
     private var token = ""
+    private var separateCleanup: AICleanup?
     private var turn = UUID()
     private var target: Task<FocusTarget?, Never>?
     private var autoStop: Task<Void, Never>?
@@ -83,22 +91,31 @@ final class Dictation: ObservableObject {
     private var loudest = 0.0
 
     var configured: Bool { hasKey || (try? Endpoint(settings.connection.endpoint).isLocal) == true }
+    var needsCleanupKey: Bool {
+        guard settings.cleanup == .ai, let base = settings.cleanupEndpoint else { return false }
+        return !hasCleanupKey && (try? Endpoint.cleanup(base).isLocal) != true
+    }
     var permissionNeeded: Bool { micAccess != .authorized || !canPaste }
     var status: String {
         if phase.busy { return phase.label }
         if !configured { return "Add an API key" }
+        if needsCleanupKey { return "Add a cleanup key" }
         if micAccess != .authorized { return "Allow microphone" }
-        if !canPaste { return "Clipboard only" }
+        if !canPaste { return "Enable insertion" }
         return "Ready to dictate"
     }
 
     init(settings: Preferences = .load(), mic: AudioInput = Microphone(),
+         pin: @escaping @MainActor (DictationRecord) async -> Clipdeck.Result = {
+             await Clipdeck.save($0, to: Clipdeck.discover())
+         },
          captureFocus: @escaping @MainActor () -> Task<FocusTarget?, Never> = { Delivery.capture() },
          sendOutput: @escaping @MainActor (String, FocusTarget?) async throws -> Delivery.Outcome = {
              try await Delivery.send($0, to: $1)
          }) {
         self.settings = settings
         self.mic = mic
+        self.pin = pin
         self.captureFocus = captureFocus
         self.sendOutput = sendOutput
         self.micAccess = mic.authorization
@@ -110,6 +127,7 @@ final class Dictation: ObservableObject {
         // Let Core Audio discover devices before the first key press, with no active audio stream.
         DispatchQueue.global(qos: .utility).async { _ = InputDevices.snapshot() }
         loadKey()
+        loadCleanupKey()
         prepare()
     }
 
@@ -144,7 +162,7 @@ final class Dictation: ObservableObject {
 
     private func loadKey() {
         token = ""
-        do { token = try Keychain.read(settings.connection.endpoint) ?? "" }
+        do { token = try Keychain.transcription.read(settings.connection.endpoint) ?? "" }
         catch { detail = error.localizedDescription }
         hasKey = !token.isEmpty
     }
@@ -152,8 +170,8 @@ final class Dictation: ObservableObject {
     func saveConnection(_ config: Connection, key: String) throws {
         guard !phase.busy else { throw AppError.message("Finish dictation before changing the connection.") }
         let config = try config.validated()
-        if !key.trimmed.isEmpty { try Keychain.save(key, for: config.endpoint) }
-        let saved = try Keychain.read(config.endpoint) ?? ""
+        if !key.trimmed.isEmpty { try Keychain.transcription.save(key, for: config.endpoint) }
+        let saved = try Keychain.transcription.read(config.endpoint) ?? ""
         guard try !saved.isEmpty || Endpoint(config.endpoint).isLocal else {
             throw AppError.message("Add a key for this endpoint. Keys are kept separately.")
         }
@@ -167,10 +185,54 @@ final class Dictation: ObservableObject {
 
     func removeKey() throws {
         guard !phase.busy else { throw AppError.message("Finish dictation before removing the key.") }
-        try Keychain.remove(settings.connection.endpoint)
+        try Keychain.transcription.remove(settings.connection.endpoint)
         transcriber.cancel()
         token = ""
         hasKey = false
+    }
+
+    private func loadCleanupKey() {
+        separateCleanup = nil
+        hasCleanupKey = false
+        guard settings.cleanup == .ai, let base = settings.cleanupEndpoint else { return }
+        do {
+            separateCleanup = try cleanupClient(endpoint: base, key: "")
+            hasCleanupKey = separateCleanup?.hasKey == true
+        } catch { detail = error.localizedDescription }
+    }
+
+    /// Resolves a settings draft without ever using the audio key for a separate URL.
+    func cleanupClient(endpoint: String?, key: String) throws -> AICleanup {
+        guard let endpoint else {
+            return try AICleanup(endpoint: Endpoint(settings.connection.endpoint), key: token)
+        }
+        let url = try Endpoint.cleanup(endpoint)
+        let value = key.trimmed.isEmpty ? try Keychain.cleanup.read(url.base) ?? "" : key.trimmed
+        return try AICleanup(endpoint: url, key: value)
+    }
+
+    func saveCleanup(endpoint: String?, model: String, key: String) throws {
+        guard !phase.busy else { throw AppError.message("Finish dictation before changing cleanup.") }
+        let model = try AICleanup.validatedModel(model)
+        let client = try cleanupClient(endpoint: endpoint, key: key)
+        if endpoint != nil, !key.trimmed.isEmpty {
+            try Keychain.cleanup.save(key, for: client.endpoint.base)
+        }
+        var updated = settings
+        updated.cleanupEndpoint = endpoint == nil ? nil : client.endpoint.base
+        updated.cleanupModel = model
+        separateCleanup = endpoint == nil ? nil : client
+        hasCleanupKey = separateCleanup?.hasKey == true
+        settings = updated
+        detail = ""
+    }
+
+    func removeCleanupKey() throws {
+        guard !phase.busy else { throw AppError.message("Finish dictation before removing the key.") }
+        guard let endpoint = settings.cleanupEndpoint else { return }
+        try Keychain.cleanup.remove(Endpoint.cleanup(endpoint).base)
+        separateCleanup = nil
+        hasCleanupKey = false
     }
 
     func prepare() {
@@ -247,9 +309,10 @@ final class Dictation: ObservableObject {
             guard let self, self.turn == id else { return }
             self.abort(error.localizedDescription)
         })
-        if snapshot.cleanup == .ai, snapshot.overlapCleanup, config.connection.transport == .realtime {
+        let cleanup = AICleanup.forTurn(snapshot, transcription: config, separate: separateCleanup)
+        if let cleanup, snapshot.overlapCleanup, config.connection.transport == .realtime {
             let early = CleanupStart { text in
-                try await AICleanup.run(text, settings: snapshot, options: config)
+                try await cleanup.run(text, settings: snapshot)
             }
             earlyCleanup = early
             transcriber.onPartial = { [weak early] in early?.append($0) }
@@ -258,7 +321,7 @@ final class Dictation: ObservableObject {
         transcriber.begin(config) { [weak self] result in
             guard let self, self.turn == id else { return }
             switch result {
-            case .success(let raw): self.process(raw, settings: snapshot, options: config, id: id)
+            case .success(let raw): self.process(raw, settings: snapshot, cleanup: cleanup, id: id)
             case .failure(let error): self.abort(error.localizedDescription)
             }
         }
@@ -288,7 +351,7 @@ final class Dictation: ObservableObject {
         }
     }
 
-    private func process(_ raw: String, settings snapshot: Preferences, options: SessionOptions, id: UUID) {
+    private func process(_ raw: String, settings snapshot: Preferences, cleanup: AICleanup?, id: UUID) {
         let pending = earlyCleanup?.matchingJob(for: raw)
         let finalTime = ProcessInfo.processInfo.systemUptime
         let latency = Int((finalTime - stoppedAt) * 1000)
@@ -297,32 +360,50 @@ final class Dictation: ObservableObject {
             guard let self, self.turn == id else { return }
             var text = TextProcessing.finish(raw, settings: snapshot)
             var note = ""
-            if snapshot.cleanup == .ai && !text.isEmpty {
+            if let cleanup, !text.isEmpty {
                 self.phase = .cleaning
                 do {
                     let cleaned: String
                     if let pending {
                         cleaned = try await pending.value
                     } else {
-                        cleaned = try await AICleanup.run(raw, settings: snapshot, options: options)
+                        cleaned = try await cleanup.run(raw, settings: snapshot)
                     }
                     text = Vocabulary.compiled(snapshot.dictionary).apply(to: cleaned)
                     note = " · AI \(Int((ProcessInfo.processInfo.systemUptime - finalTime) * 1000)) ms"
                 } catch {
                     note = " · AI unavailable, used Instant"
                 }
+            } else if snapshot.cleanup == .ai {
+                note = " · Check Cleanup settings, used Instant"
             }
             guard !Task.isCancelled && self.turn == id else { return }
             self.target = nil
             guard !text.isEmpty else { self.report(.empty, "No speech detected."); return }
             let original = await target?.value
             guard !Task.isCancelled && self.turn == id else { return }
-            do {
-                let outcome = try await self.sendOutput(text, original)
-                guard self.turn == id else { return }
-                self.report(outcome == .pasted ? .pasted : .copied, "\(outcome.rawValue) · Transcription \(latency) ms\(note)")
-            } catch {
-                if self.turn == id { self.report(.issue, error.localizedDescription) }
+            let record = DictationRecord(text, id: id)
+            // Start both deliveries together. Insertion never waits for a
+            // Clipdeck launch, signature verification, or database write.
+            let storage = snapshot.useClipdeck ? Task { await self.pin(record) } : nil
+            let outcome = (try? await self.sendOutput(text, original)) ?? .unconfirmed
+            guard !Task.isCancelled, self.turn == id else { return }
+            let timing = " · Transcription \(latency) ms\(note)"
+            if outcome == .inserted {
+                self.report(.inserted, outcome.rawValue + timing)
+            }
+            let pinResult = await storage?.value
+            guard !Task.isCancelled, self.turn == id else { return }
+            self.lastPin = pinResult
+            let destination = pinResult.map { " · " + $0.label } ?? ""
+            let summary = outcome.rawValue + destination + timing
+            if outcome == .inserted {
+                self.detail = summary
+            } else if pinResult == .saved {
+                self.report(.saved, summary)
+            } else {
+                self.report(.issue, summary)
+                self.showUndelivered?(text)
             }
         }
     }

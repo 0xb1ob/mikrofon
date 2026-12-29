@@ -45,46 +45,34 @@ import AppKit
             print(String(format: "editor check median %.3f ms", samples.sorted()[5]))
         } else { print("no editable target") }
 
-        let text = "Mikrofon \u{1f30d} — café"
+        let text: String
+        switch args[2] {
+        case "long": text = String(repeating: "Eighteen letters… 🌏 日曜日. ", count: 28).trimmed
+        case "multiline", "richlines": text = "Send the draft.\n\nCheck the date.\nNext step."
+        case "consecutive": text = "First.\nSecond.\nThird."
+        case "nested-lines": text = "First.\nSecond."
+        case "short": text = "Y"
+        default: text = "Mikrofon \u{1f30d} — café"
+        }
         let board = NSPasteboard.general
         let initial = board.changeCount
-        // Preserve existing clipboard items locally for the duration of the
-        // fixture. Never send them to the fixture or print their contents.
-        let old = board.pasteboardItems ?? []
-        var backup: [NSPasteboardItem] = []
-        for item in old {
-            let copy = NSPasteboardItem()
-            for type in item.types {
-                guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
-                    print("Test cancelled to preserve the clipboard.")
-                    exit(4)
-                }
-            }
-            backup.append(copy)
-        }
         guard fixture.isActive, initial == board.changeCount else { exit(2) }
+        if ["changed", "moved"].contains(args[2]) {
+            guard target != nil else { exit(2) }
+            let root = Bundle.main.bundleURL.deletingLastPathComponent()
+            try Data().write(to: root.appendingPathComponent("ready"))
+            let signal = root.appendingPathComponent("moved")
+            for _ in 0..<80 {
+                if FileManager.default.fileExists(atPath: signal.path) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard FileManager.default.fileExists(atPath: signal.path), fixture.isActive else { exit(2) }
+        }
         let start = ProcessInfo.processInfo.systemUptime
         let result = try await Delivery.send(text, to: target)
         print(String(format: "delivery including confirmation %.2f ms",
                      1000 * (ProcessInfo.processInfo.systemUptime - start)))
-        let after = board.changeCount
-        let placed = after != initial && board.string(forType: .string) == text
-        print("outcome=\(result.rawValue), clipboard=\(placed)")
-        try await Task.sleep(for: .milliseconds(300))
-        if placed && board.changeCount == after {
-            board.clearContents()
-            if !backup.isEmpty && !board.writeObjects(backup) {
-                print("Clipboard restore failed")
-                exit(5)
-            }
-            let restored = board.pasteboardItems ?? []
-            let matches = restored.count == backup.count && zip(restored, backup).allSatisfy { actual, saved in
-                saved.types.allSatisfy { actual.data(forType: $0) == saved.data(forType: $0) }
-            }
-            print("restored=\(matches)")
-            if !matches { exit(5) }
-        } else {
-            print("Clipboard changed during test, leaving newer contents in place")
-        }
+        try await Task.sleep(for: .milliseconds(80))
+        print("outcome=\(result.rawValue), unchanged=\(initial == board.changeCount)")
     }
 }

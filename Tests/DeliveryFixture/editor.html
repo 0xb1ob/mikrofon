@@ -8,16 +8,16 @@ div,input {padding: 8px; border-radius: 6px; border: 1px solid #aaa; width: 90%;
 </style>
 <strong>Testing Mikrofon in Electron</strong><p></p><section></section>
 <script>
-let editor, pastes, inputs;
+let editor, pastes, inputs, other, submitKeys;
 function setup(kind) {
-    pastes = inputs = 0;
+    pastes = inputs = submitKeys = 0; other = null;
     document.querySelector('p').textContent = 'Test field · ' + kind;
     editor = document.createElement(kind === 'plain' || kind === 'password' ? 'input' :
-        kind === 'textarea' ? 'textarea' : 'div');
+        ['textarea', 'multiline'].includes(kind) ? 'textarea' : 'div');
     if (kind === 'password') editor.type = 'password';
     if (editor.tagName === 'DIV') {
         editor.contentEditable = 'true';
-        if (kind === 'nested') {
+        if (kind === 'nested' || kind === 'nested-lines') {
             editor.innerHTML = '<p><br></p>';
         } else {
             editor.setAttribute('role','textbox');
@@ -26,14 +26,42 @@ function setup(kind) {
     }
     document.querySelector('section').replaceChildren(editor);
     editor.addEventListener('paste', event => { pastes++; if (kind === 'ignore') event.preventDefault(); });
+    if (kind === 'ignore') editor.addEventListener('beforeinput', event => event.preventDefault());
     editor.addEventListener('input', () => inputs++);
+    editor.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === 'Tab') submitKeys++; });
+    if (kind === 'moved') editor.textContent = 'Remain';
     editor.focus();
+    if (kind === 'moved') getSelection().collapse(editor.firstChild, 1);
     if (kind === 'replace') {
         editor.textContent = 'Start select this end';
         getSelection().setBaseAndExtent(editor.firstChild,6,editor.firstChild,17);
     }
 }
+function changeFocus(kind) {
+    if (kind === 'changed') {
+        other = document.createElement('input');
+        document.querySelector('section').append(other);
+        other.focus();
+    } else {
+        getSelection().collapse(editor.firstChild, 4);
+    }
+}
 function outcome() {
-    return {text: editor.tagName === 'DIV' ? editor.innerText : editor.value, inputs, pastes};
+    let text = editor.value;
+    if (editor.tagName === 'DIV') {
+        // Paragraph-based editors store each logical line in its own block.
+        // Browsers add a visual blank line between paragraphs when selecting.
+        const nodes = [...editor.childNodes];
+        if (nodes.length && nodes.every(n => n.nodeName === 'P')) {
+            text = nodes.map(p => p.textContent).join('\n');
+        } else {
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            getSelection().removeAllRanges();
+            getSelection().addRange(range);
+            text = getSelection().toString();
+        }
+    }
+    return {text, inputs, pastes, submitKeys, other: other?.value};
 }
 </script>

@@ -5,7 +5,7 @@ import AVFoundation
 enum Probe {
     @MainActor static func main() async {
         do {
-            guard let key = try Keychain.read(Keychain.openAI) else { throw AppError.message("No test key saved.") }
+            guard let key = try Keychain.transcription.read(Keychain.openAI) else { throw AppError.message("No test key saved.") }
             let file = try AVAudioFile(forReading: URL(fileURLWithPath: ".build/speech.wav"),
                                        commonFormat: .pcmFormatInt16, interleaved: true)
             let audio = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
@@ -14,6 +14,11 @@ enum Probe {
             let data = Data(bytes: audio.int16ChannelData![0], count: Int(audio.frameLength) * 2)
             let s = Transcriber()
             var settings = Preferences()
+            let cerebras = CommandLine.arguments.contains("--cerebras")
+            if !cerebras {
+                settings.cleanupEndpoint = nil
+                settings.cleanupModel = AICleanup.luna
+            }
             if CommandLine.arguments.contains("--file") {
                 settings.connection.transport = .upload
                 settings.connection.model = Transport.upload.defaultModel
@@ -24,6 +29,13 @@ enum Probe {
                 settings.dictionary = ""
             }
             let options = try SessionOptions(settings, key: key)
+            let cleanup: AICleanup
+            if cerebras {
+                let key = try Keychain.cleanup.read(AICleanup.cerebras) ?? ""
+                cleanup = try AICleanup(endpoint: Endpoint(AICleanup.cerebras), key: key)
+            } else {
+                cleanup = try AICleanup(endpoint: options.endpoint, key: key)
+            }
             if CommandLine.arguments.contains("--prewarm") && settings.connection.transport == .realtime {
                 let start = ProcessInfo.processInfo.systemUptime
                 s.onReady = { print("Prewarm in \(Int((ProcessInfo.processInfo.systemUptime - start)*1000)) ms") }
@@ -46,7 +58,7 @@ enum Probe {
                 var early: CleanupStart?
                 if CommandLine.arguments.contains("--overlap") {
                     early = CleanupStart { text in
-                        try await AICleanup.run(text, settings: settings, options: options)
+                        try await cleanup.run(text, settings: settings)
                     }
                 }
                 s.onReady = { print("ready +\(elapsed()) ms") }
@@ -81,7 +93,10 @@ enum Probe {
                     if let job = early.matchingJob(for: text) {
                         let result = try await job.value
                         print("Early request matched. Stop to clean output: \(elapsed() - commit) ms. \(result)")
-                    } else { print("Final differed from draft. Discarded provisional result.") }
+                    } else {
+                        let result = try await cleanup.run(text, settings: settings)
+                        print("Draft unavailable or changed. Stop to clean output: \(elapsed() - commit) ms. \(result)")
+                    }
                 }
             }
             s.cancel()
@@ -90,7 +105,7 @@ enum Probe {
                             "open the pull request on git hub and attach the pdf",
                             "book the room for tuesday scratch that wednesday period"] {
                     let start = ProcessInfo.processInfo.systemUptime
-                    let cleaned = try await AICleanup.run(raw, settings: settings, options: options)
+                    let cleaned = try await cleanup.run(raw, settings: settings)
                     print("Cleanup in \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) ms: \(cleaned)")
                 }
             }

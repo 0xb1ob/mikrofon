@@ -46,17 +46,18 @@ enum OpenAI {
         return String(decoding: data, as: UTF8.self)
     }
 
-    static func failure(code: Int?, detail: [String: Any]? = nil) -> AppError {
+    static func failure(code: Int?, detail: [String: Any]? = nil, cleanup: Bool = false) -> AppError {
         let reason = detail?["code"] as? String ?? ""
+        let section = cleanup ? "Cleanup" : "Connection"
         if code == 401 || reason == "invalid_api_key" {
-            return .message("The API key was rejected. Update it in Connection.")
+            return .message("The API key was rejected. Update it in \(section).")
         }
         if code == 403 { return .message("Access denied. Check project permissions for this model.") }
         if code == 429 || reason == "rate_limit_exceeded" || reason == "insufficient_quota" {
             return .message("Rate or usage limit reached. Check your API quota.")
         }
-        if code == 404 || reason == "model_not_found" { return .message("Check the endpoint and model ID in Connection.") }
-        if let code { return .message("The endpoint returned HTTP \(code). Check Connection.") }
+        if code == 404 || reason == "model_not_found" { return .message("Check the endpoint and model ID in \(section).") }
+        if let code { return .message("The endpoint returned HTTP \(code). Check \(section).") }
         // Never display raw server messages. Some providers echo the bearer token.
         let param = detail?["param"] as? String ?? ""
         for field in ["keywords", "languages", "language", "prompt", "delay", "model", "turn_detection"] where param.contains(field) {
@@ -66,11 +67,13 @@ enum OpenAI {
         return .message("Transcription failed. Check the model and endpoint.")
     }
 
-    static func post(_ request: URLRequest) async throws -> [String: Any] {
+    static func post(_ request: URLRequest, cleanup: Bool = false) async throws -> [String: Any] {
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        guard (200..<300).contains(status) else { throw failure(code: status, detail: object?["error"] as? [String: Any]) }
+        guard (200..<300).contains(status) else {
+            throw failure(code: status, detail: object?["error"] as? [String: Any], cleanup: cleanup)
+        }
         guard let object else { throw AppError.message("The endpoint returned an unexpected response.") }
         return object
     }

@@ -25,6 +25,7 @@ enum MikrofonApp {
         status.button?.imagePosition = .imageOnly
         status.menu = menu
         menu.delegate = self
+        controller.showUndelivered = { [weak self] text in self?.showUndelivered(text) }
         controller.onPhase = { [weak self] state in self?.refresh(state) }
         controller.onLevel = { [weak self] value in self?.widget.meter(value) }
         controller.showSettings = { [weak self] section in self?.show(section) }
@@ -49,6 +50,7 @@ enum MikrofonApp {
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
         if !controller.configured { show(.connection) }
+        else if controller.needsCleanupKey { show(.cleanup) }
         else if controller.micAccess != .authorized || !controller.shortcutIssue.isEmpty { show(.general) }
     }
 
@@ -60,7 +62,9 @@ enum MikrofonApp {
     func applicationWillTerminate(_ notification: Notification) { controller.suspend() }
 
     @objc private func suspend() { controller.suspend() }
-    @objc private func resume() { controller.prepare() }
+    @objc private func resume() {
+        controller.prepare()
+    }
     @objc private func screensChanged() { widget.restore() }
 
     private func displayWidget(_ show: Bool) {
@@ -74,8 +78,8 @@ enum MikrofonApp {
         case .recording: symbol = "record.circle.fill"
         case .cleaning: symbol = "wand.and.stars"
         case .transcribing: symbol = "ellipsis.circle"
-        case .pasted: symbol = "checkmark.circle"
-        case .copied: symbol = "doc.on.doc"
+        case .inserted: symbol = "checkmark.circle"
+        case .saved: symbol = "tray.and.arrow.down"
         case .issue: symbol = "exclamationmark.triangle"
         case .empty, .cancelled: symbol = "mic.slash"
         }
@@ -106,6 +110,9 @@ enum MikrofonApp {
         let shortcut = controller.settings.shortcut.title
         _ = item("\(toggle)    \(shortcut)", phase.busy && phase != .recording ? nil : #selector(self.toggle))
         if phase.busy { _ = item("Cancel dictation", #selector(cancelDictation)) }
+        if controller.settings.useClipdeck {
+            _ = item("Open Microphone in Clipdeck", #selector(openMicrophone))
+        }
         let cleanup = item("Cleanup", nil)
         cleanup.isEnabled = true
         let choices = NSMenu()
@@ -123,8 +130,36 @@ enum MikrofonApp {
         _ = item("Quit Mikrofon", #selector(quit), key: "q")
     }
 
+    /// Last resort for a closed field and an unavailable or disabled pinboard.
+    /// The text exists only in this one-off view and is never saved by Mikrofon.
+    private func showUndelivered(_ text: String) {
+        let viewer = NSAlert()
+        viewer.messageText = "Dictation wasn’t saved"
+        viewer.informativeText = "Insertion couldn’t be confirmed. Select the text you need before closing this window."
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 440, height: 180)
+        if let editor = scroll.documentView as? NSTextView {
+            editor.isEditable = false
+            editor.isSelectable = true
+            editor.font = .systemFont(ofSize: 14)
+            editor.textContainerInset = NSSize(width: 10, height: 10)
+            editor.string = text
+        }
+        viewer.accessoryView = scroll
+        viewer.addButton(withTitle: "Done")
+        NSApp.activate(ignoringOtherApps: true)
+        viewer.runModal()
+    }
+
     @objc private func selectCleanup(_ sender: NSMenuItem) {
-        if let mode = CleanupMode(rawValue: sender.title) { controller.settings.cleanup = mode }
+        if let mode = CleanupMode(rawValue: sender.title) {
+            controller.settings.cleanup = mode
+            if controller.needsCleanupKey { show(.cleanup) }
+        }
+    }
+    @objc private func openMicrophone() {
+        if case .found = Clipdeck.discover() { Clipdeck.openBoard() }
+        else { show(.delivery) }
     }
     @objc private func toggleWidget() { controller.settings.showWidget.toggle() }
     @objc private func toggle() { controller.toggle() }

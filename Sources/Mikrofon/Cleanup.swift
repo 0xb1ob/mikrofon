@@ -9,7 +9,7 @@ enum CleanupMode: String, CaseIterable, Codable {
         switch self {
         case .off: "Keep the transcript with dictionary spelling corrections."
         case .instant: "Tidy hesitations, spacing and punctuation on this Mac."
-        case .ai: "Apply your full instructions in a second request to the same endpoint."
+        case .ai: "Send text and instructions to the cleanup provider. If it fails, use Instant."
         }
     }
 }
@@ -64,13 +64,54 @@ enum Preset {
     """
 }
 
-enum AICleanup {
-    static func request(text: String, settings: Preferences, options: SessionOptions) throws -> URLRequest {
-        guard let url = URL(string: options.endpoint.base)?.appendingPathComponent("chat/completions") else {
+/// Bind the credential to its endpoint. Neither is derived from the audio
+/// request unless the user explicitly shares the transcription connection.
+struct AICleanup {
+    static let cerebras = "https://api.cerebras.ai/v1"
+    static let inkling = "inkling-2-small"
+    static let luna = "gpt-6-luna"
+
+    let endpoint: Endpoint
+    private let apiKey: String
+    var hasKey: Bool { !apiKey.isEmpty }
+
+    init(endpoint: Endpoint, key: String) throws {
+        let key = key.trimmed
+        guard !key.isEmpty || endpoint.isLocal else {
+            throw AppError.message("Enter a cleanup key for this endpoint.")
+        }
+        guard key.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw AppError.message("Check the cleanup key for spaces or line breaks.")
+        }
+        self.endpoint = endpoint
+        self.apiKey = key
+    }
+
+    static func forTurn(_ settings: Preferences, transcription: SessionOptions, separate: Self?) -> Self? {
+        guard settings.cleanup == .ai else { return nil }
+        guard let base = settings.cleanupEndpoint else {
+            return try? Self(endpoint: transcription.endpoint, key: transcription.apiKey)
+        }
+        guard let endpoint = try? Endpoint.cleanup(base) else { return nil }
+        if let separate, separate.endpoint == endpoint { return separate }
+        return try? Self(endpoint: endpoint, key: "")
+    }
+
+    static func validatedModel(_ input: String) throws -> String {
+        let model = input.trimmed
+        guard !model.isEmpty, !model.contains(where: \.isNewline) else {
+            throw AppError.message("Enter a cleanup model ID.")
+        }
+        return model
+    }
+
+    func request(text: String, settings: Preferences) throws -> URLRequest {
+        guard let url = URL(string: endpoint.base)?.appendingPathComponent("chat/completions") else {
             throw AppError.message("Check the cleanup endpoint.")
         }
-        var request = try options.request()
-        request.url = url
+        let model = try Self.validatedModel(settings.cleanupModel)
+        var request = URLRequest(url: url)
+        if hasKey { request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization") }
         request.httpMethod = "POST"
         request.timeoutInterval = text.count < 500 ? 8 : 25
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -78,19 +119,21 @@ enum AICleanup {
         let prompt = instructions
             .replacingOccurrences(of: "{{agentName}}", with: "Mikrofon")
             .replacingOccurrences(of: "{{context}}", with: settings.connection.context)
-            .replacingOccurrences(of: "{{vocabulary}}", with: options.words.joined(separator: ", "))
+            .replacingOccurrences(of: "{{vocabulary}}", with: Vocabulary.compiled(settings.dictionary).keywords.joined(separator: ", "))
         let escaped = text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
         var body: [String: Any] = [
-            "model": settings.cleanupModel.trimmed,
+            "model": model,
             "messages": [["role": "system", "content": prompt],
                          ["role": "user", "content": "<transcript>\(escaped)</transcript>"]]
         ]
-        if options.endpoint.base == Keychain.openAI {
+        if model == Self.inkling {
+            body["reasoning_effort"] = "low"
+        }
+        if endpoint.base == Keychain.openAI {
             body["store"] = false
-            let model = settings.cleanupModel.trimmed
-            if model == "gpt-6-luna" || model.hasPrefix("gpt-5.4") {
+            if model == Self.luna || model.hasPrefix("gpt-5.4") {
                 body["reasoning_effort"] = "none"
             }
         }
@@ -98,9 +141,13 @@ enum AICleanup {
         return request
     }
 
-    static func run(_ text: String, settings: Preferences, options: SessionOptions) async throws -> String {
-        let request = try request(text: text, settings: settings, options: options)
-        let object = try await OpenAI.post(request)
+    func run(_ text: String, settings: Preferences) async throws -> String {
+        let request = try request(text: text, settings: settings)
+        let object = try await OpenAI.post(request, cleanup: true)
+        return try Self.result(object, for: text)
+    }
+
+    static func result(_ object: [String: Any], for text: String) throws -> String {
         guard let choices = object["choices"] as? [[String: Any]], let choice = choices.first,
               (choice["finish_reason"] as? String ?? "stop") == "stop",
               let message = choice["message"] as? [String: Any],
@@ -108,7 +155,8 @@ enum AICleanup {
             throw AppError.message("Cleanup returned an incomplete response.")
         }
         let result = content.trimmed
-        guard !result.lowercased().hasPrefix("<transcript>"), result.count <= max(120, text.count * 3) else {
+        guard !result.lowercased().hasPrefix("<transcript>"), !result.lowercased().hasPrefix("<think>"),
+              result.count <= max(120, text.count * 3) else {
             throw AppError.message("Unexpected cleanup response.")
         }
         return result.replacingOccurrences(of: "&lt;", with: "<")

@@ -386,7 +386,7 @@ private final class FakeMic: AudioInput {
             XCTAssertNil(target)
             XCTAssertEqual(text, "Can you check GitHub?")
             delivered.fulfill()
-            return .copied
+            return .inserted
         })
         var phases = [Phase]()
         controller.onPhase = { phases.append($0) }
@@ -412,8 +412,122 @@ private final class FakeMic: AudioInput {
         controller.toggle()
         XCTAssertFalse(mic.running)
         await fulfillment(of: [delivered], timeout: 3)
-        XCTAssertEqual(phases, [.recording, .transcribing, .copied])
+        XCTAssertEqual(phases, [.recording, .transcribing, .inserted])
         XCTAssertFalse(controller.detail.contains("GitHub"))
+        controller.suspend()
+    }
+
+    func testClipdeckReceivesTheFinishedTurnEvenWhenFocusChanges() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        var prefs = Preferences()
+        prefs.connection = try await peer.run().connection
+        prefs.useClipdeck = true
+        prefs.cleanup = .ai // Missing secondary key must use Instant.
+        prefs.dictionary = "git hub → GitHub"
+        prefs.overlapCleanup = true
+        let mic = FakeMic()
+        var saved = [DictationRecord]()
+        let done = expectation(description: "Clipdeck confirms the pin")
+        let controller = Dictation(settings: prefs, mic: mic,
+            pin: { saved.append($0); return .saved },
+            captureFocus: { Task { nil } },
+            sendOutput: { text, target in
+                XCTAssertNil(target)
+                XCTAssertEqual(text, "Please open GitHub.")
+                return .skipped
+            })
+        controller.showUndelivered = { _ in XCTFail("Already archived") }
+        controller.onPhase = { if $0 == .saved { done.fulfill() } }
+        peer.handler = { conn, event, _ in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.append":
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.delta", "delta": "Draft"])
+            case "input_audio_buffer.commit":
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "turn"])
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.completed",
+                                 "item_id": "turn", "transcript": "Um, please open git hub."])
+            default: break
+            }
+        }
+        controller.toggle()
+        mic.sample?(Data(repeating: 7, count: 5760), 0.08)
+        controller.stop()
+        await fulfillment(of: [done], timeout: 3)
+        XCTAssertEqual(saved.map(\.text), ["Please open GitHub."])
+        XCTAssertEqual(controller.lastPin, .saved)
+        XCTAssertTrue(controller.detail.contains("Instant"))
+        XCTAssertFalse(controller.detail.contains("GitHub"))
+        controller.suspend()
+    }
+
+    func testConfirmedInsertionDoesNotWaitForClipdeck() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        var prefs = Preferences()
+        prefs.connection = try await peer.run().connection
+        prefs.useClipdeck = true
+        let mic = FakeMic()
+        let inserted = expectation(description: "Insertion confirmed")
+        let pending = expectation(description: "Pin is pending")
+        var finish: CheckedContinuation<Clipdeck.Result, Never>?
+        let controller = Dictation(settings: prefs, mic: mic, pin: { item in
+            XCTAssertEqual(item.text, "Final")
+            return await withCheckedContinuation { finish = $0; pending.fulfill() }
+        }, captureFocus: { Task { nil } }, sendOutput: { _, _ in .inserted })
+        controller.onPhase = { if $0 == .inserted { inserted.fulfill() } }
+        peer.handler = { conn, event, _ in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.commit":
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "turn"])
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.completed",
+                                 "item_id": "turn", "transcript": "Final"])
+            default: break
+            }
+        }
+        controller.toggle()
+        mic.sample?(Data(repeating: 7, count: 5760), 0.08)
+        controller.stop()
+        await fulfillment(of: [inserted, pending], timeout: 2)
+        XCTAssertEqual(controller.phase, .inserted)
+        XCTAssertFalse(controller.phase.busy)
+        finish?.resume(returning: .saved)
+        controller.suspend()
+    }
+
+    func testUnavailablePinboardShowsOneOffRecoveryWithoutAFalseSuccess() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        var prefs = Preferences()
+        prefs.connection = try await peer.run().connection
+        prefs.useClipdeck = true
+        let mic = FakeMic()
+        let shown = expectation(description: "Recovery view")
+        let controller = Dictation(settings: prefs, mic: mic, pin: { _ in .paused },
+            captureFocus: { Task { nil } }, sendOutput: { _, _ in .unconfirmed })
+        controller.showUndelivered = {
+            XCTAssertEqual($0, "Final")
+            shown.fulfill()
+        }
+        peer.handler = { conn, event, _ in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.commit":
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "turn"])
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.completed",
+                                 "item_id": "turn", "transcript": "Final"])
+            default: break
+            }
+        }
+        controller.toggle()
+        mic.sample?(Data(repeating: 7, count: 5760), 0.08)
+        controller.stop()
+        await fulfillment(of: [shown], timeout: 2)
+        XCTAssertEqual(controller.phase, .issue)
+        XCTAssertFalse(controller.detail.contains("Final"))
+        XCTAssertEqual(controller.lastPin, .paused)
         controller.suspend()
     }
 
@@ -422,9 +536,11 @@ private final class FakeMic: AudioInput {
         prefs.connection.endpoint = "http://localhost:12000/v1"
         prefs.connection.transport = .upload
         prefs.connection.model = "local"
+        prefs.useClipdeck = true
         let mic = FakeMic()
-        let controller = Dictation(settings: prefs, mic: mic, captureFocus: { Task { nil } },
-                                    sendOutput: { _, _ in XCTFail("Unexpected delivery"); return .copied })
+        let controller = Dictation(settings: prefs, mic: mic,
+                                    pin: { _ in XCTFail("Unexpected pin"); return .failed }, captureFocus: { Task { nil } },
+                                    sendOutput: { _, _ in XCTFail("Unexpected delivery"); return .inserted })
         controller.toggle()
         mic.sample?(Data(repeating: 0, count: 8000), 0)
         controller.toggle()

@@ -1,16 +1,17 @@
 import AppKit
 import ApplicationServices
-import Carbon.HIToolbox
 
 struct FocusTarget {
     let pid: pid_t
     let field: AXUIElement
     let capturedSelection: CFRange?
+    let characterCount: Int?
 
-    init(pid: pid_t, field: AXUIElement, capturedSelection: CFRange? = nil) {
+    init(pid: pid_t, field: AXUIElement, capturedSelection: CFRange? = nil, characterCount: Int? = nil) {
         self.pid = pid
         self.field = field
         self.capturedSelection = capturedSelection
+        self.characterCount = characterCount
     }
 
     static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -52,7 +53,7 @@ struct FocusTarget {
     }
 
     private static let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute,
-                                     "AXEditable", kAXSelectedTextRangeAttribute]
+                                     "AXEditable", kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute]
 
     private static func metadata(_ field: AXUIElement) -> [CFTypeRef?] {
         // Batch queries across the process boundary. Missing attributes can be
@@ -86,16 +87,16 @@ struct FocusTarget {
                        selectedTextWritable: writable(field, kAXSelectedTextAttribute),
                        valueWritable: writable(field, kAXValueAttribute),
                        hasCaret: caret != nil) else { return nil }
-        return FocusTarget(pid: pid, field: field, capturedSelection: caret)
+        return FocusTarget(pid: pid, field: field, capturedSelection: caret, characterCount: values[5] as? Int)
     }
 }
 
 @MainActor
 enum Delivery {
     enum Outcome: String {
-        case pasted = "Pasted"
-        case copied = "Copied"
-        case unconfirmed = "Copied · Paste unconfirmed"
+        case inserted = "Inserted"
+        case skipped = "No active field"
+        case unconfirmed = "Insertion unconfirmed"
     }
 
     static func capture(enableEditorSupport: Bool = true) -> Task<FocusTarget?, Never> {
@@ -118,40 +119,96 @@ enum Delivery {
         }
     }
 
-    static func send(_ text: String, to original: FocusTarget?, board: NSPasteboard = .general) async throws -> Outcome {
-        try Task.checkCancellation()
-        // Electron may acknowledge AXSelectedText writes without editing the
-        // document. Always publish the transcript and use a real paste command.
-        board.clearContents()
-        guard board.setString(text, forType: .string) else {
-            throw AppError.message("Can’t write to the clipboard.")
+    // Use short Unicode events for Chromium. Prefer whole graphemes and never
+    // split a surrogate pair.
+    nonisolated static func chunks(_ text: String) -> [[UInt16]] {
+        var parts: [[UInt16]] = []
+        var current: [UInt16] = []
+        for character in text {
+            let value = String(character)
+            if current.count + value.utf16.count > 20, !current.isEmpty {
+                parts.append(current)
+                current = []
+            }
+            for scalar in value.unicodeScalars {
+                if current.count + scalar.utf16.count > 20 {
+                    parts.append(current)
+                    current = []
+                }
+                current.append(contentsOf: scalar.utf16)
+            }
         }
-        let change = board.changeCount
-        guard let original, NSWorkspace.shared.frontmostApplication?.processIdentifier == original.pid,
-              let current = await capture(enableEditorSupport: false).value,
-              current.pid == original.pid, CFEqual(original.field, current.field) else { return .copied }
+        if !current.isEmpty { parts.append(current) }
+        return parts
+    }
 
+    private static func matches(_ original: FocusTarget) async -> FocusTarget? {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == original.pid,
+              let current = await capture(enableEditorSupport: false).value,
+              current.pid == original.pid, CFEqual(original.field, current.field),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == original.pid else { return nil }
+        return current
+    }
+
+    private static func needsKeyboard(_ target: FocusTarget) -> Bool {
+        // Chromium reports a successful selected-text write without editing
+        // contenteditable fields. Deliver Unicode directly to its process.
+        let app = NSRunningApplication(processIdentifier: target.pid)
+        if let bundle = app?.bundleURL, FileManager.default.fileExists(atPath: bundle
+            .appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) { return true }
+        let identifier = app?.bundleIdentifier ?? ""
+        return ["com.google.Chrome", "com.microsoft.edgemac", "company.thebrowser.Browser",
+                "com.brave.Browser", "org.chromium.Chromium"].contains { identifier.hasPrefix($0) }
+    }
+
+    private static func type(_ text: String, in target: FocusTarget) async throws -> Outcome? {
+        guard let source = CGEventSource(stateID: .privateState) else { return .skipped }
+        let parts = chunks(text)
+        for (index, part) in parts.enumerated() {
+            // Bound the amount posted between focus checks for long dictations.
+            if index > 0 && index.isMultiple(of: 4), await matches(target) == nil { return .unconfirmed }
+            try Task.checkCancellation()
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
+                  let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+            else { return index == 0 ? .skipped : .unconfirmed }
+            // Never simulate Return or Tab, even for multiline dictation.
+            for event in [down, up] {
+                event.flags = []
+                event.keyboardSetUnicodeString(stringLength: part.count, unicodeString: part)
+                event.postToPid(target.pid)
+            }
+        }
+        return nil
+    }
+
+    static func send(_ text: String, to original: FocusTarget?) async throws -> Outcome {
+        try Task.checkCancellation()
+        guard !text.isEmpty, let original, let current = await matches(original) else { return .skipped }
         try Task.checkCancellation()
         let before = current.capturedSelection
-        guard let source = CGEventSource(stateID: .privateState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == current.pid else { return .copied }
-        guard board.changeCount == change else {
-            throw AppError.message("Clipboard changed before paste. Dictation was not inserted.")
+        if let start = original.capturedSelection {
+            guard let before, before.location == start.location, before.length == start.length else { return .skipped }
         }
-        down.flags = .maskCommand
-        up.flags = .maskCommand
-        down.postToPid(current.pid)
-        up.postToPid(current.pid)
 
-        // Posting events does not mean an editor accepted the paste. Only
-        // confirm when the caret lands where this insertion would end. Never
-        // repeat a paste when the editor is slow or hides its selection.
+        // Replace only the selection. Never fetch or replace the document's
+        // value, use the pasteboard, or replay an ambiguous insertion.
+        let chromium = needsKeyboard(current)
+        if !chromium, FocusTarget.writable(current.field, kAXSelectedTextAttribute) {
+            try Task.checkCancellation()
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == current.pid else { return .skipped }
+            let status = AXUIElementSetAttributeValue(current.field, kAXSelectedTextAttribute as CFString, text as CFString)
+            if status == .attributeUnsupported || status == .notImplemented {
+                guard await matches(current) != nil else { return .skipped }
+                if let outcome = try await type(text, in: current) { return outcome }
+            } else if status != .success { return .unconfirmed }
+        } else if let outcome = try await type(text, in: current) { return outcome }
+
         guard let before else { return .unconfirmed }
         let insertedLength = text.utf16.count
-        // Use deadlines measured from the paste. Slow accessibility calls and
-        // early polls must not delay the next check or extend the time budget.
+        // Chromium can represent newlines as block boundaries that move the
+        // caret by fewer units. Require matching length growth as well in that case.
+        let multiline = chromium && text.contains("\n")
         let clock = ContinuousClock()
         let posted = clock.now
         for milliseconds in [5, 12, 24, 48, 84, 164] {
@@ -161,11 +218,33 @@ enum Delivery {
             } else if milliseconds != 164 { continue }
             try Task.checkCancellation()
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == current.pid else { break }
-            let selection = await Task.detached(priority: .userInitiated) { current.selection }.value
-            if let after = selection, after.length == 0, after.location - before.location == insertedLength {
-                return .pasted
+            let (selection, count) = await Task.detached(priority: .userInitiated) {
+                (current.selection, multiline ? FocusTarget.attribute(current.field, kAXNumberOfCharactersAttribute) as? Int : nil)
+            }.value
+            guard let after = selection, after.length == 0 else { continue }
+            if after.location - before.location == insertedLength { return .inserted }
+            if multiline, let initial = current.characterCount, let count,
+               confirmedBlocks(text, before: before, after: after, initial: initial, count: count) {
+                return .inserted
             }
         }
         return .unconfirmed
+    }
+
+    nonisolated static func confirmedBlocks(_ text: String, before: CFRange, after: CFRange,
+                                            initial: Int, count: Int) -> Bool {
+        guard after.length == 0, after.location > before.location, count != initial else { return false }
+        let lines = text.split(separator: "\n")
+        guard lines.count > 1 else { return false }
+        let breaks = lines.count - 1
+        let characters = lines.reduce(0) { $0 + $1.utf16.count }
+        let growth = count - initial + before.length
+        let movement = after.location - before.location
+        // Empty blocks contribute a placeholder to the caret, but Chromium's
+        // reported length collapses adjacent line breaks.
+        if growth == characters + breaks && movement == text.utf16.count - breaks { return true }
+        // A paragraph-backed field can start with one empty <br> placeholder.
+        let placeholder = initial == 1 && before.location == 0 && before.length == 0 ? 1 : 0
+        return growth + placeholder == text.utf16.count && movement == text.utf16.count - 2 * breaks
     }
 }

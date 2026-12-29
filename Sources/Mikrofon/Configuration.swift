@@ -69,7 +69,10 @@ struct Preferences: Codable, Equatable {
     var activation = Activation.adaptive
     var microphoneUID: String? // nil chooses a local microphone automatically
     var cleanup = CleanupMode.instant
-    var cleanupModel = "gpt-6-luna"
+    // Missing in older preferences. Codable decodes a missing optional as nil,
+    // keeping those users on their existing transcription service until they opt in.
+    var cleanupEndpoint: String? = AICleanup.cerebras
+    var cleanupModel = AICleanup.inkling
     private var startCleanupEarly: Bool?
     var overlapCleanup: Bool {
         get { startCleanupEarly ?? false }
@@ -78,6 +81,13 @@ struct Preferences: Codable, Equatable {
     var instructions = Preset.instructions
     var dictionary = Preset.dictionary
     var connection = Connection()
+    // Backwards-compatible optional storage. Installing Clipdeck alone
+    // doesn't grant it access to dictation history.
+    private var clipdeckEnabled: Bool?
+    var useClipdeck: Bool {
+        get { clipdeckEnabled ?? false }
+        set { clipdeckEnabled = newValue }
+    }
     var showWidget = true
     var warmUp = true
 
@@ -148,6 +158,14 @@ struct Endpoint: Equatable {
         while parts.path.last == "/" { parts.path.removeLast() }
         guard let url = parts.url else { throw AppError.message("Check the endpoint URL.") }
         base = url.absoluteString
+    }
+
+    /// Accept both a base URL and a Chat Completions URL copied from a provider.
+    static func cleanup(_ raw: String) throws -> Endpoint {
+        let endpoint = try Endpoint(raw)
+        let suffix = "/chat/completions"
+        guard endpoint.base.hasSuffix(suffix) else { return endpoint }
+        return try Endpoint(String(endpoint.base.dropLast(suffix.count)))
     }
 
     func url(for mode: Transport) throws -> URL {

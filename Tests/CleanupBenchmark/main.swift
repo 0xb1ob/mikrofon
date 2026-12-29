@@ -22,10 +22,10 @@ for pass in 0..<(dictionaryOnly ? 1 : 26) {
 }
 var data: [String: Any] = ["outputs": outputs, "ms": timings]
 if !dictionaryOnly {
-    let options = try SessionOptions(settings, key: "unused-fixture")
+    let client = try AICleanup(endpoint: Endpoint(AICleanup.cerebras), key: "unused-fixture")
     var prompts = [String]()
     for input in inputs {
-        let request = try AICleanup.request(text: input, settings: settings, options: options)
+        let request = try client.request(text: input, settings: settings)
         guard let body = request.httpBody,
               let json = try JSONSerialization.jsonObject(with: body) as? [String: Any],
               let messages = json["messages"] as? [[String: String]],

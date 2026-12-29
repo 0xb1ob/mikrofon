@@ -25,7 +25,6 @@ struct BrandMark: View {
 struct SettingsView: View {
     @ObservedObject var app: Dictation
     @Environment(\.colorScheme) private var scheme
-    @State private var confirmReset = false
 
     // Use the running app's own release metadata.
     static let version = versionLabel(Bundle.main.infoDictionary ?? [:])
@@ -46,6 +45,7 @@ struct SettingsView: View {
                 Text(app.section.rawValue).font(.system(size: 23, weight: .semibold))
                 switch app.section {
                 case .general: general
+                case .delivery: DeliverySettings(app: app)
                 case .cleanup: cleanup
                 case .dictionary: dictionary
                 case .connection: ConnectionView(app: app)
@@ -97,7 +97,7 @@ struct SettingsView: View {
             }
             Spacer()
             HStack(spacing: 7) {
-                Circle().fill(app.phase.busy ? Color.coral : (app.permissionNeeded || !app.configured ? .orange : .green))
+                Circle().fill(app.phase.busy ? Color.coral : (app.permissionNeeded || !app.configured || app.needsCleanupKey ? .orange : .green))
                     .frame(width: 7, height: 7)
                 Text(app.status).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
             }.padding(.leading, 10).padding(.bottom, 21)
@@ -144,7 +144,7 @@ struct SettingsView: View {
                           app.micAccess == .notDetermined ? "Allow" : "Open Settings", app.allowMicrophone)
             }
             Divider()
-            accessRow("cursorarrow.click.2", "Accessibility", "Paste at the cursor or copy when no field is active",
+            accessRow("cursorarrow.click.2", "Accessibility", "Insert into the original field without touching the clipboard",
                       app.canPaste, "Enable", app.allowPaste)
         }.surface()
 
@@ -185,30 +185,7 @@ struct SettingsView: View {
             Hint(app.settings.cleanup.help)
         }.surface()
         if app.settings.cleanup == .ai {
-            HStack {
-                Text("Cleanup model").fontWeight(.medium)
-                TextField("Model ID", text: $app.settings.cleanupModel)
-                    .textFieldStyle(.roundedBorder).autocorrectionDisabled()
-            }
-            if app.settings.connection.transport == .realtime {
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Start AI cleanup at key release", isOn: $app.settings.overlapCleanup)
-                    Hint("Saves time when the draft matches. Changes can cost a second cleanup request.")
-                }
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Instructions").fontWeight(.medium)
-                    Spacer()
-                    Button("Restore preset") { confirmReset = true }
-                        .disabled(app.settings.instructions == Preset.instructions)
-                        .confirmationDialog("Restore the original cleanup instructions?", isPresented: $confirmReset) {
-                            Button("Restore", role: .destructive) { app.settings.instructions = Preset.instructions }
-                        }
-                }
-                Editor(text: $app.settings.instructions).frame(height: 126)
-                Hint("{{vocabulary}} uses your dictionary. If cleanup fails, Instant takes over.")
-            }
+            CleanupSettings(app: app)
         } else {
             VStack(alignment: .leading, spacing: 11) {
                 Text("What changes").fontWeight(.semibold)
@@ -297,7 +274,7 @@ private struct MicrophonePicker: View {
     }
 }
 
-private struct Hint: View {
+struct Hint: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
@@ -306,7 +283,7 @@ private struct Hint: View {
     }
 }
 
-private extension View {
+extension View {
     func surface() -> some View {
         self.padding(14).frame(maxWidth: .infinity, alignment: .leading)
             .background(.background.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
@@ -314,7 +291,7 @@ private extension View {
     }
 }
 
-private struct Editor: View {
+struct Editor: View {
     @Binding var text: String
     var body: some View {
         TextEditor(text: $text)
@@ -442,7 +419,7 @@ private struct ConnectionView: View {
         .disabled(app.phase.busy)
         HStack {
             if !message.isEmpty { Hint(message).lineLimit(2) }
-            else { Hint("Keys are saved separately for each endpoint.") }
+            else { Hint("Transcription keys are stored in Keychain per endpoint.") }
             Spacer()
             Button("Save connection") {
                 do {

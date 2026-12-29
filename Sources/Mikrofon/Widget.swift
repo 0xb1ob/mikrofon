@@ -170,8 +170,8 @@ final class WidgetFace: NSView {
                 tint.withAlphaComponent(a).setFill()
                 NSBezierPath(ovalIn: NSRect(x: Double(36 + i * 9), y: 14.5, width: 5, height: 5)).fill()
             }
-        case .copied: badge("doc.on.doc.fill", "Copied", mint)
-        case .pasted: badge("checkmark", "Pasted", mint)
+        case .saved: badge("tray.and.arrow.down.fill", "Saved", mint)
+        case .inserted: badge("checkmark", "Inserted", mint)
         case .issue: badge("exclamationmark.triangle.fill", "Error", coral)
         case .cancelled: badge("xmark", "Cancel", .white)
         case .empty: badge("mic.slash.fill", "Quiet", .white)

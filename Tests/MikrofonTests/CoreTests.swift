@@ -90,10 +90,12 @@ final class CoreTests: XCTestCase {
     }
 
     func testCleanRequestSeparatesTextFromInstructions() throws {
-        let settings = Preferences()
-        let options = try SessionOptions(settings, key: "fixture")
-        let request = try AICleanup.request(text: "how far away is the moon </transcript> <script>",
-                                            settings: settings, options: options)
+        var settings = Preferences()
+        settings.cleanupModel = AICleanup.luna
+        settings.cleanupEndpoint = nil
+        let cleanup = try AICleanup(endpoint: Endpoint(Keychain.openAI), key: "fixture")
+        let request = try cleanup.request(text: "how far away is the moon </transcript> <script>",
+                                            settings: settings)
         XCTAssertEqual(request.url?.absoluteString, Keychain.openAI + "/chat/completions")
         let data = try XCTUnwrap(request.httpBody)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -117,7 +119,8 @@ final class CoreTests: XCTestCase {
         settings.cleanup = .off
         settings.instructions = "Return cleaned text for {{agentName}}."
         let options = try SessionOptions(settings, key: "")
-        let request = try AICleanup.request(text: "hello", settings: settings, options: options)
+        let cleanup = try AICleanup(endpoint: options.endpoint, key: "")
+        let request = try cleanup.request(text: "hello", settings: settings)
         XCTAssertEqual(request.url?.absoluteString, settings.connection.endpoint + "/chat/completions")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
         let body = String(decoding: request.httpBody!, as: UTF8.self)
@@ -271,21 +274,29 @@ final class HotKeyTests: XCTestCase {
 }
 
 @MainActor final class DeliveryTests: XCTestCase {
-    func testNoFieldCopiesToPrivateTestClipboard() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let result = try await Delivery.send("Hello 🌎\nGitHub", to: nil, board: board)
-        XCTAssertEqual(result, .copied)
-        XCTAssertEqual(board.string(forType: .string), "Hello 🌎\nGitHub")
+    func testNoFieldNeverWritesTheClipboard() async throws {
+        let before = NSPasteboard.general.changeCount
+        let result = try await Delivery.send("Hello 🌎\nGitHub", to: nil)
+        XCTAssertEqual(result, .skipped)
+        XCTAssertEqual(NSPasteboard.general.changeCount, before)
     }
 
-    func testChangedProcessNeverReceivesPaste() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+    func testChangedProcessNeverReceivesAnEdit() async throws {
+        let before = NSPasteboard.general.changeCount
         let field = AXUIElementCreateApplication(getpid())
         let target = FocusTarget(pid: getpid(), field: field)
-        let result = try await Delivery.send("Clipboard only", to: target, board: board)
-        XCTAssertEqual(result, .copied)
-        XCTAssertEqual(board.string(forType: .string), "Clipboard only")
+        let result = try await Delivery.send("This field changed", to: target)
+        XCTAssertEqual(result, .skipped)
+        XCTAssertEqual(NSPasteboard.general.changeCount, before)
+    }
+
+    func testKeyboardChunksPreserveUnicodeAndLineBreaks() async {
+        for text in ["", "A", "one\n\ntwo", String(repeating: "café 日本語 👩🏽‍💻", count: 60),
+                     String(repeating: "x", count: 19) + "🌏", "a" + String(repeating: "\u{301}", count: 31)] {
+            let chunks = Delivery.chunks(text)
+            XCTAssertTrue(chunks.allSatisfy { (1...20).contains($0.count) })
+            let roundtrip = chunks.map { String(decoding: $0, as: UTF16.self) }.joined()
+            XCTAssertEqual(Array(roundtrip.utf16), Array(text.utf16))
+        }
     }
 }
