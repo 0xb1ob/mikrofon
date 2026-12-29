@@ -99,19 +99,33 @@ enum Delivery {
         case unconfirmed = "Insertion unconfirmed"
     }
 
+    // Codex ships Codex Framework.framework. Checking only for the stock
+    // Electron framework would miss its editor at both capture and insertion.
+    nonisolated static func isChromium(identifier: String?, bundle: URL?) -> Bool {
+        if let identifier {
+            if identifier == "com.openai.codex" || identifier.hasPrefix("com.openai.codex.") { return true }
+            let browsers = ["com.google.Chrome", "com.microsoft.edgemac", "company.thebrowser.Browser",
+                            "com.brave.Browser", "org.chromium.Chromium"]
+            if browsers.contains(where: { identifier.hasPrefix($0) }) { return true }
+        }
+        guard let bundle else { return false }
+        return FileManager.default.fileExists(atPath: bundle.appendingPathComponent(
+            "Contents/Frameworks/Electron Framework.framework").path)
+    }
+
     static func capture(enableEditorSupport: Bool = true) -> Task<FocusTarget?, Never> {
         let frontmost = NSWorkspace.shared.frontmostApplication
         let pid = frontmost?.processIdentifier
         let bundle = frontmost?.bundleURL
+        let identifier = frontmost?.bundleIdentifier
         return Task.detached(priority: .userInitiated) {
             guard let pid else { return nil }
             if let target = FocusTarget.current(pid: pid) { return target }
             // Some Electron editors expose only the window until an assistive
             // client asks for their accessibility tree. Do this only at key-down
             // when the normal check found no editor, while the user is speaking.
-            guard enableEditorSupport, AXIsProcessTrusted(), let bundle,
-                  FileManager.default.fileExists(atPath: bundle.appendingPathComponent(
-                    "Contents/Frameworks/Electron Framework.framework").path),
+            guard enableEditorSupport, AXIsProcessTrusted(),
+                  isChromium(identifier: identifier, bundle: bundle),
                   AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid),
                     "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success else { return nil }
             try? await Task.sleep(for: .milliseconds(60))
@@ -154,11 +168,7 @@ enum Delivery {
         // Chromium reports a successful selected-text write without editing
         // contenteditable fields. Deliver Unicode directly to its process.
         let app = NSRunningApplication(processIdentifier: target.pid)
-        if let bundle = app?.bundleURL, FileManager.default.fileExists(atPath: bundle
-            .appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) { return true }
-        let identifier = app?.bundleIdentifier ?? ""
-        return ["com.google.Chrome", "com.microsoft.edgemac", "company.thebrowser.Browser",
-                "com.brave.Browser", "org.chromium.Chromium"].contains { identifier.hasPrefix($0) }
+        return isChromium(identifier: app?.bundleIdentifier, bundle: app?.bundleURL)
     }
 
     private static func type(_ text: String, in target: FocusTarget) async throws -> Outcome? {

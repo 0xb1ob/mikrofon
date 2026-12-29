@@ -274,6 +274,23 @@ final class HotKeyTests: XCTestCase {
 }
 
 @MainActor final class DeliveryTests: XCTestCase {
+    func testCodexUsesUnicodeInsertionWithoutTheStockElectronFramework() {
+        XCTAssertTrue(Delivery.isChromium(identifier: "com.openai.codex", bundle: nil))
+        XCTAssertTrue(Delivery.isChromium(identifier: "com.openai.codex.beta", bundle: nil))
+        XCTAssertFalse(Delivery.isChromium(identifier: "com.openai.codexOther", bundle: nil))
+        XCTAssertFalse(Delivery.isChromium(identifier: "com.apple.TextEdit", bundle: nil))
+        XCTAssertTrue(Delivery.isChromium(identifier: "com.google.Chrome.canary", bundle: nil))
+    }
+
+    func testElectronDetectionWorksWithAnUnlistedBundleIdentifier() throws {
+        let app = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
+        defer { try? FileManager.default.removeItem(at: app) }
+        XCTAssertFalse(Delivery.isChromium(identifier: "test.editor", bundle: app))
+        let framework = app.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+        try FileManager.default.createDirectory(at: framework, withIntermediateDirectories: true)
+        XCTAssertTrue(Delivery.isChromium(identifier: "test.editor", bundle: app))
+    }
+
     func testNoFieldNeverWritesTheClipboard() async throws {
         let before = NSPasteboard.general.changeCount
         let result = try await Delivery.send("Hello 🌎\nGitHub", to: nil)
