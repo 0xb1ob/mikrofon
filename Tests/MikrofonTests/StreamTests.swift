@@ -1,0 +1,441 @@
+import XCTest
+import Network
+import AVFoundation
+@testable import Mikrofon
+
+/// Runs a real, loopback-only WebSocket server. No microphone, account or
+/// external network is needed, and all test frames contain synthetic bytes.
+private final class Peer {
+    let listener: NWListener
+    private let queue = DispatchQueue(label: "Mikrofon.loopback")
+    private var clients = [NWConnection]()
+    private var index = 0
+    var handler: ((NWConnection, [String: Any], Int) -> Void)?
+
+    init() throws {
+        let config = NWParameters.tcp
+        config.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let ws = NWProtocolWebSocket.Options()
+        ws.autoReplyPing = true
+        config.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+        listener = try NWListener(using: config)
+    }
+
+    func run() async throws -> SessionOptions {
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            listener.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.listener.stateUpdateHandler = nil
+                    continuation.resume(returning: self.listener.port!.rawValue)
+                case .failed(let error):
+                    self.listener.stateUpdateHandler = nil
+                    continuation.resume(throwing: error)
+                default: break
+                }
+            }
+            listener.newConnectionHandler = { [weak self] conn in
+                guard let self else { return }
+                self.index += 1
+                self.clients.append(conn)
+                conn.start(queue: self.queue)
+                self.read(conn, self.index)
+            }
+            listener.start(queue: queue)
+        }
+        var settings = Preferences()
+        settings.connection.endpoint = "http://127.0.0.1:\(port)/v1"
+        return try SessionOptions(settings, key: "")
+    }
+
+    private func read(_ conn: NWConnection, _ num: Int) {
+        conn.receiveMessage { [weak self] data, _, _, error in
+            guard error == nil, let self, let data,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            self.handler?(conn, object, num)
+            self.read(conn, num)
+        }
+    }
+
+    static func send(_ conn: NWConnection, _ object: [String: String]) {
+        let context = NWConnection.ContentContext(identifier: "response", metadata: [
+            NWProtocolWebSocket.Metadata(opcode: .text)
+        ])
+        let data = try! JSONSerialization.data(withJSONObject: object)
+        conn.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
+    }
+
+    func after(milliseconds: Int, _ action: @escaping () -> Void) {
+        queue.asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: DispatchWorkItem(block: action))
+    }
+
+    func stop() {
+        queue.sync { handler = nil; clients.forEach { $0.cancel() }; listener.cancel() }
+    }
+}
+
+@MainActor final class StreamTests: XCTestCase {
+    private let finalType = "conversation.item.input_audio_transcription.completed"
+
+    func testPipelinedAudioOverlapsSetupButCommitWaitsForAcknowledgement() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let stream = Transcriber(pipelineAudio: { _ in true })
+        defer { stream.cancel() }
+        let done = expectation(description: "Received one final result")
+        let input = Data((0..<(55 * DictationPCM.packetBytes)).map { UInt8($0 % 251) })
+        let final = finalType
+        var sentUpdate = false
+        var packets = Data()
+        var acknowledged = false
+        peer.handler = { conn, event, _ in
+            switch event["type"] as? String {
+            case "session.update": sentUpdate = true
+            case "input_audio_buffer.append":
+                XCTAssertTrue(sentUpdate)
+                packets.append(Data(base64Encoded: event["audio"] as! String)!)
+                if packets.count == input.count {
+                    // Withhold the acknowledgement until all the queued audio
+                    // is in. An early commit would be observed during this gap.
+                    peer.after(milliseconds: 40) {
+                        acknowledged = true
+                        Peer.send(conn, ["type": "session.updated"])
+                    }
+                }
+            case "input_audio_buffer.commit":
+                XCTAssertTrue(acknowledged)
+                XCTAssertEqual(packets, input)
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "one"])
+                Peer.send(conn, ["type": final, "item_id": "one", "transcript": "Complete"])
+            default: XCTFail("Unexpected message")
+            }
+        }
+        stream.begin(options) { result in
+            XCTAssertEqual(try? result.get(), "Complete")
+            done.fulfill()
+        }
+        for offset in stride(from: 0, to: input.count, by: DictationPCM.packetBytes) {
+            stream.append(input[offset..<(offset + DictationPCM.packetBytes)])
+        }
+        stream.finish()
+        await fulfillment(of: [done], timeout: 3)
+    }
+
+    func testCustomProviderWaitsForSetupBeforeAudio() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let stream = Transcriber()
+        defer { stream.cancel() }
+        var acknowledged = false
+        let sent = expectation(description: "Sent audio to configured provider")
+        peer.handler = { conn, event, _ in
+            switch event["type"] as? String {
+            case "session.update":
+                peer.after(milliseconds: 40) {
+                    acknowledged = true
+                    Peer.send(conn, ["type": "session.updated"])
+                }
+            case "input_audio_buffer.append":
+                XCTAssertTrue(acknowledged)
+                sent.fulfill()
+            default: XCTFail("Unexpected message")
+            }
+        }
+        stream.begin(options) { _ in XCTFail("No final expected") }
+        stream.append(Data(repeating: 42, count: DictationPCM.packetBytes))
+        await fulfillment(of: [sent], timeout: 3)
+    }
+
+    func testShortLastCaptureFlushesBeforeCommit() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let stream = Transcriber()
+        defer { stream.cancel() }
+        let ready = expectation(description: "Session ready")
+        let sent = expectation(description: "One network packet while recording")
+        let done = expectation(description: "Final after tail packet")
+        let final = finalType
+        let frame = Data(repeating: 5, count: DictationPCM.captureBytes)
+        let tail = Data(repeating: 93, count: DictationPCM.captureBytes)
+        var packets = [Data]()
+        peer.handler = { conn, event, _ in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.append":
+                packets.append(Data(base64Encoded: event["audio"] as! String)!)
+                if packets.count == 1 { sent.fulfill() }
+            case "input_audio_buffer.commit":
+                XCTAssertEqual(packets, [frame + frame + frame + frame, tail])
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "one"])
+                Peer.send(conn, ["type": final, "item_id": "one", "transcript": "Ready"])
+            default: XCTFail("Unexpected message")
+            }
+        }
+        stream.onReady = { ready.fulfill() }
+        stream.begin(options) { result in
+            XCTAssertEqual(try? result.get(), "Ready")
+            done.fulfill()
+        }
+        await fulfillment(of: [ready], timeout: 3)
+        for _ in 0..<4 { stream.append(frame) }
+        await fulfillment(of: [sent], timeout: 3)
+        stream.append(tail)
+        stream.finish()
+        stream.append(frame) // A callback from after key-up must not reach the wire.
+        stream.finish()
+        await fulfillment(of: [done], timeout: 3)
+    }
+
+    func testStopDuringHandshakeAndTwoTurns() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        var packets = Data()
+        var turn = 0
+        let input = Data((0..<24100).map { UInt8($0 % 251) })
+        let final = finalType
+        peer.handler = { conn, event, connections in
+            XCTAssertEqual(connections, 1)
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.append":
+                packets.append(Data(base64Encoded: event["audio"] as! String)!)
+            case "input_audio_buffer.commit":
+                turn += 1
+                XCTAssertEqual(packets.count, input.count)
+                XCTAssertTrue(packets == input)
+                packets.removeAll()
+                let id = "item-\(turn)"
+                // Deliberately deliver irrelevant and reordered final events.
+                Peer.send(conn, ["type": final, "item_id": "other", "transcript": "stale"])
+                if turn == 1 { Peer.send(conn, ["type": final, "item_id": id, "transcript": "first"]) }
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": id])
+                if turn == 2 { Peer.send(conn, ["type": final, "item_id": id, "transcript": "second"]) }
+            default: XCTFail("Unexpected client message")
+            }
+        }
+        let stream = Transcriber()
+        defer { stream.cancel() }
+        for expected in ["first", "second"] {
+            let done = expectation(description: "Final matches this commit")
+            stream.begin(options) { result in
+                XCTAssertEqual(try? result.get(), expected)
+                done.fulfill()
+            }
+            stream.append(input.prefix(600))
+            stream.append(input.dropFirst(600))
+            stream.finish()
+            stream.finish()
+            await fulfillment(of: [done], timeout: 3)
+        }
+    }
+
+    func testPartialBeforeKeyUpAndPrewarm() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let final = finalType
+        peer.handler = { conn, event, _ in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.append":
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.delta",
+                                 "delta": "draft", "item_id": "speech"])
+            case "input_audio_buffer.commit":
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "speech"])
+                Peer.send(conn, ["type": final, "item_id": "speech", "transcript": "corrected"])
+            default: break
+            }
+        }
+        let stream = Transcriber()
+        defer { stream.cancel() }
+        let connected = expectation(description: "Authenticated before dictating")
+        stream.onReady = { connected.fulfill() }
+        stream.prepare(options)
+        await fulfillment(of: [connected], timeout: 3)
+        stream.onReady = nil
+        let partial = expectation(description: "Draft while key is down")
+        let done = expectation(description: "Corrected completion")
+        var finished = false
+        stream.onPartial = { value in
+            XCTAssertFalse(finished)
+            XCTAssertEqual(value, "draft")
+            partial.fulfill()
+        }
+        stream.begin(options) { result in
+            XCTAssertEqual(try? result.get(), "corrected")
+            XCTAssertTrue(finished)
+            done.fulfill()
+        }
+        stream.append(Data(repeating: 5, count: 6000))
+        await fulfillment(of: [partial], timeout: 3)
+        finished = true
+        stream.finish()
+        await fulfillment(of: [done], timeout: 3)
+    }
+
+    func testReconnectBeforeCommit() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let full = Data(repeating: 72, count: 7680)
+        let final = finalType
+        peer.handler = { conn, event, attempt in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.append":
+                if attempt == 1 { conn.forceCancel(); return }
+                XCTAssertEqual(attempt, 2)
+                XCTAssertEqual(event["audio"] as? String, full.base64EncodedString())
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.delta", "delta": "recovered"])
+            case "input_audio_buffer.commit":
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "second"])
+                Peer.send(conn, ["type": final, "item_id": "second", "transcript": "recovered"])
+            default: break
+            }
+        }
+        let stream = Transcriber()
+        defer { stream.cancel() }
+        let done = expectation(description: "One complete turn after connection loss")
+        stream.onPartial = { [weak stream] _ in stream?.finish() }
+        stream.begin(options) { result in
+            XCTAssertEqual(try? result.get(), "recovered")
+            done.fulfill()
+        }
+        stream.append(full)
+        await fulfillment(of: [done], timeout: 4)
+    }
+
+    func testCancelThenReject() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        peer.handler = { conn, event, _ in
+            if event["type"] as? String == "session.update" { Peer.send(conn, ["type": "error"]) }
+        }
+        let stream = Transcriber()
+        defer { stream.cancel() }
+        stream.begin(options) { _ in XCTFail("Unexpected delivery after cancellation") }
+        stream.cancel()
+        let failed = expectation(description: "Provider errors end the turn")
+        stream.begin(options) { result in
+            if case .success = result { XCTFail("Expected error") }
+            failed.fulfill()
+        }
+        await fulfillment(of: [failed], timeout: 3)
+    }
+}
+
+@MainActor final class OverlapTests: XCTestCase {
+    func testCleanupMatchesConfirmedText() async throws {
+        let early = CleanupStart { $0.uppercased() }
+        early.append("Hello")
+        early.append(" world")
+        early.start()
+        let job = try XCTUnwrap(early.matchingJob(for: "Hello world "))
+        let result = try await job.value
+        XCTAssertEqual(result, "HELLO WORLD")
+    }
+
+    func testRejectChangedText() async {
+        let early = CleanupStart { $0.uppercased() }
+        early.append("Send it on Thursday")
+        early.start()
+        XCTAssertNil(early.matchingJob(for: "Send it on Thursday no wait Friday"))
+        XCTAssertNil(early.matchingJob(for: "Send it on Thursday"))
+        early.start()
+        XCTAssertNil(early.matchingJob(for: ""))
+    }
+}
+
+
+private final class FakeMic: AudioInput {
+    var authorization: AVAuthorizationStatus { .authorized }
+    private(set) var running = false
+    private(set) var sample: ((Data, Double) -> Void)?
+    private(set) var requestedInput: String?
+    func start(preferredUID: String?, output: @escaping (Data, Double) -> Void, failure: @escaping (Error) -> Void) {
+        requestedInput = preferredUID
+        running = true
+        sample = output
+    }
+    func stop(_ done: @escaping () -> Void) {
+        running = false
+        done()
+    }
+}
+
+@MainActor final class PipelineTests: XCTestCase {
+    func testDictationFromInputToDelivery() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let sent = expectation(description: "Audio reaches the provider while still recording")
+        let delivered = expectation(description: "Only cleaned final text is sent")
+        let mic = FakeMic()
+        var prefs = Preferences()
+        prefs.connection = options.connection
+        prefs.dictionary = "git hub → GitHub"
+        prefs.microphoneUID = "local-usb-test"
+        let controller = Dictation(settings: prefs, mic: mic, captureFocus: { Task { nil } },
+                                   sendOutput: { text, target in
+            XCTAssertNil(target)
+            XCTAssertEqual(text, "Can you check GitHub?")
+            delivered.fulfill()
+            return .copied
+        })
+        var phases = [Phase]()
+        controller.onPhase = { phases.append($0) }
+        peer.handler = { conn, event, _ in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.append":
+                sent.fulfill()
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.delta", "delta": "provisional"])
+            case "input_audio_buffer.commit":
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "item"])
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.completed",
+                                 "item_id": "item", "transcript": "Um, can you, uh, check git hub?"])
+            default: break
+            }
+        }
+        controller.toggle()
+        XCTAssertTrue(mic.running)
+        XCTAssertEqual(mic.requestedInput, "local-usb-test")
+        mic.sample?(Data(repeating: 10, count: 5760), 0.08)
+        await fulfillment(of: [sent], timeout: 2)
+        XCTAssertEqual(controller.phase, .recording)
+        controller.toggle()
+        XCTAssertFalse(mic.running)
+        await fulfillment(of: [delivered], timeout: 3)
+        XCTAssertEqual(phases, [.recording, .transcribing, .copied])
+        XCTAssertFalse(controller.detail.contains("GitHub"))
+        controller.suspend()
+    }
+
+    func testNoOutputForSilenceOrCancel() async throws {
+        var prefs = Preferences()
+        prefs.connection.endpoint = "http://localhost:12000/v1"
+        prefs.connection.transport = .upload
+        prefs.connection.model = "local"
+        let mic = FakeMic()
+        let controller = Dictation(settings: prefs, mic: mic, captureFocus: { Task { nil } },
+                                    sendOutput: { _, _ in XCTFail("Unexpected delivery"); return .copied })
+        controller.toggle()
+        mic.sample?(Data(repeating: 0, count: 8000), 0)
+        controller.toggle()
+        XCTAssertEqual(controller.phase, .empty)
+        controller.toggle()
+        XCTAssertEqual(controller.phase, .recording)
+        mic.sample?(Data(repeating: 3, count: 8000), 0.5)
+        controller.cancel()
+        XCTAssertFalse(mic.running)
+        XCTAssertEqual(controller.phase, .cancelled)
+        mic.sample?(Data(repeating: 4, count: 8000), 0.5)
+        XCTAssertEqual(controller.phase, .cancelled)
+    }
+}

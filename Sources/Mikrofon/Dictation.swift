@@ -1,0 +1,362 @@
+import AppKit
+import AVFoundation
+import SwiftUI
+
+enum Phase: Equatable {
+    case idle, recording, transcribing, cleaning, pasted, copied, issue, empty, cancelled
+
+    var busy: Bool { self == .recording || self == .transcribing || self == .cleaning }
+    var label: String {
+        switch self {
+        case .idle: "Ready"
+        case .recording: "Listening"
+        case .transcribing: "Transcribing"
+        case .cleaning: "Cleaning up"
+        case .pasted: "Pasted"
+        case .copied: "Copied"
+        case .issue: "Check settings"
+        case .empty: "No speech"
+        case .cancelled: "Cancelled"
+        }
+    }
+}
+
+enum SectionID: String, CaseIterable, Identifiable {
+    case general = "General"
+    case cleanup = "Cleanup"
+    case dictionary = "Dictionary"
+    case connection = "Connection"
+    var id: Self { self }
+    var symbol: String {
+        switch self {
+        case .general: "slider.horizontal.3"
+        case .cleanup: "wand.and.stars"
+        case .dictionary: "text.book.closed"
+        case .connection: "cable.connector"
+        }
+    }
+}
+
+@MainActor
+final class Dictation: ObservableObject {
+    @Published var settings: Preferences {
+        didSet {
+            settings.save()
+            if settings.showWidget != oldValue.showWidget { onWidgetVisibility?(settings.showWidget) }
+            if settings.warmUp != oldValue.warmUp && !phase.busy {
+                if settings.warmUp { prepare() } else { transcriber.cancel() }
+            }
+        }
+    }
+    @Published private(set) var phase = Phase.idle {
+        didSet { onPhase?(phase) }
+    }
+    @Published private(set) var detail = ""
+    @Published private(set) var micAccess = AVCaptureDevice.authorizationStatus(for: .audio)
+    @Published private(set) var canPaste = AXIsProcessTrusted()
+    @Published private(set) var hasKey = false
+    @Published private(set) var shortcutIssue = ""
+    @Published var section = SectionID.general
+    @Published var recordingShortcut = false
+
+    var onPhase: ((Phase) -> Void)?
+    var onLevel: ((Double) -> Void)?
+    var onWidgetVisibility: ((Bool) -> Void)?
+    var showSettings: ((SectionID) -> Void)?
+    var resetWidget: (() -> Void)?
+
+    private let mic: AudioInput
+    private let captureFocus: @MainActor () -> Task<FocusTarget?, Never>
+    private let sendOutput: @MainActor (String, FocusTarget?) async throws -> Delivery.Outcome
+    private let transcriber = Transcriber()
+    private lazy var hotKey = HotKey()
+    private var activation = ActivationState()
+    private var token = ""
+    private var turn = UUID()
+    private var target: Task<FocusTarget?, Never>?
+    private var autoStop: Task<Void, Never>?
+    private var delivery: Task<Void, Never>?
+    private var feedback: Task<Void, Never>?
+    private var earlyCleanup: CleanupStart?
+    private var stoppedAt = 0.0
+    private var received = 0
+    private var loudest = 0.0
+
+    var configured: Bool { hasKey || (try? Endpoint(settings.connection.endpoint).isLocal) == true }
+    var permissionNeeded: Bool { micAccess != .authorized || !canPaste }
+    var status: String {
+        if phase.busy { return phase.label }
+        if !configured { return "Add an API key" }
+        if micAccess != .authorized { return "Allow microphone" }
+        if !canPaste { return "Clipboard only" }
+        return "Ready to dictate"
+    }
+
+    init(settings: Preferences = .load(), mic: AudioInput = Microphone(),
+         captureFocus: @escaping @MainActor () -> Task<FocusTarget?, Never> = { Delivery.capture() },
+         sendOutput: @escaping @MainActor (String, FocusTarget?) async throws -> Delivery.Outcome = {
+             try await Delivery.send($0, to: $1)
+         }) {
+        self.settings = settings
+        self.mic = mic
+        self.captureFocus = captureFocus
+        self.sendOutput = sendOutput
+        self.micAccess = mic.authorization
+    }
+
+    func startApp() {
+        hotKey.changed = { [weak self] down in self?.keyEvent(down) }
+        registerShortcut()
+        // Let Core Audio discover devices before the first key press, with no active audio stream.
+        DispatchQueue.global(qos: .utility).async { _ = InputDevices.snapshot() }
+        loadKey()
+        prepare()
+    }
+
+    func reloadPermissions() {
+        let old = canPaste
+        canPaste = AXIsProcessTrusted()
+        micAccess = mic.authorization
+        if old != canPaste && settings.shortcut.isRightModifier && !recordingShortcut { registerShortcut() }
+    }
+
+    func allowMicrophone() {
+        if micAccess == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.reloadPermissions()
+                    self?.prepare()
+                }
+            }
+        } else { openPrivacy("Microphone") }
+    }
+
+    func allowPaste() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        if !AXIsProcessTrustedWithOptions(options) { openPrivacy("Accessibility") }
+    }
+
+    private func openPrivacy(_ pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func loadKey() {
+        token = ""
+        do { token = try Keychain.read(settings.connection.endpoint) ?? "" }
+        catch { detail = error.localizedDescription }
+        hasKey = !token.isEmpty
+    }
+
+    func saveConnection(_ config: Connection, key: String) throws {
+        guard !phase.busy else { throw AppError.message("Finish dictation before changing the connection.") }
+        let config = try config.validated()
+        if !key.trimmed.isEmpty { try Keychain.save(key, for: config.endpoint) }
+        let saved = try Keychain.read(config.endpoint) ?? ""
+        guard try !saved.isEmpty || Endpoint(config.endpoint).isLocal else {
+            throw AppError.message("Add a key for this endpoint. Keys are kept separately.")
+        }
+        transcriber.cancel()
+        settings.connection = config
+        token = saved
+        hasKey = !saved.isEmpty
+        detail = ""
+        prepare()
+    }
+
+    func removeKey() throws {
+        guard !phase.busy else { throw AppError.message("Finish dictation before removing the key.") }
+        try Keychain.remove(settings.connection.endpoint)
+        transcriber.cancel()
+        token = ""
+        hasKey = false
+    }
+
+    func prepare() {
+        guard !phase.busy, settings.warmUp, configured, micAccess == .authorized,
+              let options = try? SessionOptions(settings, key: token) else { return }
+        transcriber.prepare(options)
+    }
+
+    func setRecordingShortcut(_ recording: Bool) {
+        recordingShortcut = recording
+        if recording { hotKey.clear(); activation = ActivationState() }
+        else { registerShortcut() }
+    }
+
+    func setShortcut(_ shortcut: Shortcut) {
+        recordingShortcut = false
+        if hotKey.install(shortcut) {
+            settings.shortcut = shortcut
+            shortcutIssue = ""
+        } else {
+            registerShortcut()
+            shortcutIssue = shortcut.isRightModifier && !AXIsProcessTrusted()
+                ? "Enable Accessibility to use a single modifier." : "Shortcut in use. Try another combination."
+        }
+    }
+
+    private func registerShortcut() {
+        shortcutIssue = hotKey.install(settings.shortcut) ? "" : "Shortcut unavailable. Choose another or use the widget."
+    }
+
+    private func keyEvent(_ down: Bool) {
+        guard !recordingShortcut else { return }
+        let action = activation.handle(down: down, recording: phase == .recording,
+                                       mode: settings.activation, now: ProcessInfo.processInfo.systemUptime)
+        switch action {
+        case .start: if !phase.busy { start() }
+        case .stop: stop()
+        case .none: break
+        }
+    }
+
+    func toggle() {
+        if phase == .recording { stop() }
+        else if !phase.busy { start() }
+    }
+
+    private func start() {
+        reloadPermissions()
+        guard configured else { showSettings?(.connection); return }
+        guard micAccess == .authorized else {
+            showSettings?(.general)
+            if micAccess == .notDetermined { allowMicrophone() }
+            return
+        }
+        let snapshot = settings
+        let config: SessionOptions
+        do { config = try SessionOptions(snapshot, key: token) }
+        catch { report(.issue, error.localizedDescription); return }
+        feedback?.cancel()
+        let id = UUID()
+        turn = id
+        stoppedAt = 0
+        received = 0
+        loudest = 0
+        target = captureFocus()
+        phase = .recording
+        mic.start(preferredUID: snapshot.microphoneUID, output: { [weak self] bytes, level in
+            guard let self, self.turn == id else { return }
+            self.received += bytes.count
+            self.loudest = max(level, self.loudest)
+            self.onLevel?(level)
+            self.transcriber.append(bytes)
+        }, failure: { [weak self] error in
+            guard let self, self.turn == id else { return }
+            self.abort(error.localizedDescription)
+        })
+        if snapshot.cleanup == .ai, snapshot.overlapCleanup, config.connection.transport == .realtime {
+            let early = CleanupStart { text in
+                try await AICleanup.run(text, settings: snapshot, options: config)
+            }
+            earlyCleanup = early
+            transcriber.onPartial = { [weak early] in early?.append($0) }
+            transcriber.onReady = { [weak early] in early?.cancel() }
+        }
+        transcriber.begin(config) { [weak self] result in
+            guard let self, self.turn == id else { return }
+            switch result {
+            case .success(let raw): self.process(raw, settings: snapshot, options: config, id: id)
+            case .failure(let error): self.abort(error.localizedDescription)
+            }
+        }
+        autoStop = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            guard let self, self.turn == id else { return }
+            if self.received == 0 { self.abort("No input from the microphone. Check Sound settings."); return }
+            do { try await Task.sleep(for: .seconds(471)) } catch { return }
+            if self.turn == id { self.stop() }
+        }
+    }
+
+    func stop() {
+        guard phase == .recording else { return }
+        stoppedAt = ProcessInfo.processInfo.systemUptime
+        phase = .transcribing
+        autoStop?.cancel()
+        let id = turn
+        mic.stop { [weak self] in
+            guard let self, self.turn == id else { return }
+            guard self.received >= DictationPCM.minimumBytes && self.loudest > 0.0001 else {
+                self.abort("No speech detected.", phase: .empty)
+                return
+            }
+            self.transcriber.finish()
+            self.earlyCleanup?.start()
+        }
+    }
+
+    private func process(_ raw: String, settings snapshot: Preferences, options: SessionOptions, id: UUID) {
+        let pending = earlyCleanup?.matchingJob(for: raw)
+        let finalTime = ProcessInfo.processInfo.systemUptime
+        let latency = Int((finalTime - stoppedAt) * 1000)
+        if !snapshot.warmUp { transcriber.cancel() }
+        delivery = Task { [weak self, target] in
+            guard let self, self.turn == id else { return }
+            var text = TextProcessing.finish(raw, settings: snapshot)
+            var note = ""
+            if snapshot.cleanup == .ai && !text.isEmpty {
+                self.phase = .cleaning
+                do {
+                    let cleaned: String
+                    if let pending {
+                        cleaned = try await pending.value
+                    } else {
+                        cleaned = try await AICleanup.run(raw, settings: snapshot, options: options)
+                    }
+                    text = Vocabulary.compiled(snapshot.dictionary).apply(to: cleaned)
+                    note = " · AI \(Int((ProcessInfo.processInfo.systemUptime - finalTime) * 1000)) ms"
+                } catch {
+                    note = " · AI unavailable, used Instant"
+                }
+            }
+            guard !Task.isCancelled && self.turn == id else { return }
+            self.target = nil
+            guard !text.isEmpty else { self.report(.empty, "No speech detected."); return }
+            let original = await target?.value
+            guard !Task.isCancelled && self.turn == id else { return }
+            do {
+                let outcome = try await self.sendOutput(text, original)
+                guard self.turn == id else { return }
+                self.report(outcome == .pasted ? .pasted : .copied, "\(outcome.rawValue) · Transcription \(latency) ms\(note)")
+            } catch {
+                if self.turn == id { self.report(.issue, error.localizedDescription) }
+            }
+        }
+    }
+
+    func cancel() { abort("Dictation cancelled.", phase: .cancelled) }
+
+    private func abort(_ message: String, phase: Phase = .issue) {
+        turn = UUID()
+        target?.cancel()
+        target = nil
+        autoStop?.cancel()
+        delivery?.cancel()
+        mic.stop {}
+        transcriber.cancel()
+        report(phase, message)
+    }
+
+    private func report(_ state: Phase, _ message: String) {
+        earlyCleanup?.cancel()
+        earlyCleanup = nil
+        transcriber.onReady = nil
+        transcriber.onPartial = nil
+        feedback?.cancel()
+        detail = message
+        phase = state
+        feedback = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(state == .issue ? 5 : 1.35)) } catch { return }
+            self?.phase = .idle
+        }
+    }
+
+    func suspend() {
+        if phase.busy { cancel() }
+        else { transcriber.cancel() }
+        activation = ActivationState()
+    }
+}

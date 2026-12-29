@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Mikrofon paste test</title>
+<style>
+body {font: 14px -apple-system; padding: 12px; color: #252735}
+div,input {padding: 8px; border-radius: 6px; border: 1px solid #aaa; width: 90%; min-height: 21px}
+</style>
+<strong>Testing Mikrofon in Electron</strong><p></p><section></section>
+<script>
+let editor, pastes, inputs;
+function setup(kind) {
+    pastes = inputs = 0;
+    document.querySelector('p').textContent = 'Test field · ' + kind;
+    editor = document.createElement(kind === 'plain' || kind === 'password' ? 'input' :
+        kind === 'textarea' ? 'textarea' : 'div');
+    if (kind === 'password') editor.type = 'password';
+    if (editor.tagName === 'DIV') {
+        editor.contentEditable = 'true';
+        if (kind === 'nested') {
+            editor.innerHTML = '<p><br></p>';
+        } else {
+            editor.setAttribute('role','textbox');
+            editor.setAttribute('aria-multiline','true');
+        }
+    }
+    document.querySelector('section').replaceChildren(editor);
+    editor.addEventListener('paste', event => { pastes++; if (kind === 'ignore') event.preventDefault(); });
+    editor.addEventListener('input', () => inputs++);
+    editor.focus();
+    if (kind === 'replace') {
+        editor.textContent = 'Start select this end';
+        getSelection().setBaseAndExtent(editor.firstChild,6,editor.firstChild,17);
+    }
+}
+function outcome() {
+    return {text: editor.tagName === 'DIV' ? editor.innerText : editor.value, inputs, pastes};
+}
+</script>
