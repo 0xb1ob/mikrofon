@@ -74,9 +74,11 @@ enum TextProcessing {
     private static let fillers = fillerRules(#"(?:u+m+h*|u+h+m*|e+rm+)"#)
     private static let keepUm = fillerRules(#"(?:um(?![ \t]+\p{L})|umm+h*|u+h+m*|e+rm+)"#)
     private static let spacing = [
+        // Collapse runs before punctuation can retry every suffix. ICU can skip very
+        // long runs with {2,}, so match one space or tab followed by one or more.
+        (try! NSRegularExpression(pattern: #"[ \t][ \t]+"#), " "),
         (try! NSRegularExpression(pattern: #"[ \t]+([,;:.!?])"#), "$1"),
         (try! NSRegularExpression(pattern: #",[ \t]*([,;:.!?])"#), "$1"),
-        (try! NSRegularExpression(pattern: #"[ \t]{2,}"#), " "),
         (try! NSRegularExpression(pattern: #"(?m)^[ \t]+|[ \t]+$"#), "")
     ]
 
