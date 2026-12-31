@@ -156,6 +156,33 @@ private final class Peer {
         await fulfillment(of: [sent], timeout: 3)
     }
 
+    func testBacklogIsNotReplayedAfterCommit() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let stream = Transcriber(pipelineAudio: { _ in true })
+        defer { stream.cancel() }
+        let committed = expectation(description: "Dropped after commit")
+        let failed = expectation(description: "Ended without reconnecting")
+        peer.handler = { conn, event, attempt in
+            XCTAssertEqual(attempt, 1)
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.commit":
+                committed.fulfill()
+                conn.forceCancel()
+            default: break
+            }
+        }
+        stream.begin(options) { result in
+            if case .success = result { XCTFail("Expected disconnect") }
+            failed.fulfill()
+        }
+        stream.append(Data(repeating: 42, count: 2 * DictationPCM.bytesPerSecond))
+        stream.finish()
+        await fulfillment(of: [committed, failed], timeout: 3, enforceOrder: true)
+    }
+
     func testShortLastCaptureFlushesBeforeCommit() async throws {
         let peer = try Peer()
         defer { peer.stop() }
@@ -324,33 +351,6 @@ private final class Peer {
             done.fulfill()
         }
         await fulfillment(of: [done], timeout: 4)
-    }
-
-    func testBacklogIsNotReplayedAfterCommit() async throws {
-        let peer = try Peer()
-        defer { peer.stop() }
-        let options = try await peer.run()
-        let stream = Transcriber(pipelineAudio: { _ in true })
-        defer { stream.cancel() }
-        let committed = expectation(description: "Dropped after commit")
-        let failed = expectation(description: "Ended without reconnecting")
-        peer.handler = { conn, event, attempt in
-            XCTAssertEqual(attempt, 1)
-            switch event["type"] as? String {
-            case "session.update": Peer.send(conn, ["type": "session.updated"])
-            case "input_audio_buffer.commit":
-                committed.fulfill()
-                conn.forceCancel()
-            default: break
-            }
-        }
-        stream.begin(options) { result in
-            if case .success = result { XCTFail("Expected disconnect") }
-            failed.fulfill()
-        }
-        stream.append(Data(repeating: 42, count: 2 * DictationPCM.bytesPerSecond))
-        stream.finish()
-        await fulfillment(of: [committed, failed], timeout: 3, enforceOrder: true)
     }
 
     func testCancelThenReject() async throws {
