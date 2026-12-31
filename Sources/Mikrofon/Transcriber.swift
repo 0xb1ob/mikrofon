@@ -15,7 +15,8 @@ final class Transcriber {
     private var ready = false
     private var canAppend = false
     private var sending = false
-    private var stopped = false
+    private var finishBy: SuspendingClock.Instant?
+    private var stopped: Bool { finishBy != nil }
     private var committed = false
     private var retried = false
     private var itemID: String?
@@ -26,11 +27,15 @@ final class Transcriber {
     static let byteLimit = DictationPCM.bytesPerSecond * 60 * 8
     static let warmMinutes = 15
     private let pipelineAudio: (SessionOptions) -> Bool
+    private let sleepUntil: @MainActor (SuspendingClock.Instant) async throws -> Void
 
     init(pipelineAudio: @escaping (SessionOptions) -> Bool = {
         $0.endpoint.base == Keychain.openAI && $0.connection.model == "gpt-live-transcribe"
+    }, sleepUntil: @escaping @MainActor (SuspendingClock.Instant) async throws -> Void = {
+        try await SuspendingClock().sleep(until: $0, tolerance: .milliseconds(10))
     }) {
         self.pipelineAudio = pipelineAudio
+        self.sleepUntil = sleepUntil
     }
 
     /// Warm up once on launch or setup. Idle sessions expire without reconnecting.
@@ -39,7 +44,7 @@ final class Transcriber {
         if options == config && socket != nil { return }
         close()
         options = config
-        stopped = false
+        finishBy = nil
         connect(config)
     }
 
@@ -54,12 +59,12 @@ final class Transcriber {
         retried = false
         itemID = nil
         earlyResults.removeAll()
-        stopped = false
+        finishBy = nil
         committed = false
         if config.connection.transport == .realtime {
             if ready { onReady?() }
             else if socket == nil { connect(config) }
-            else { deadline(12) }
+            else { deadline(.now + .seconds(12)) }
         }
     }
 
@@ -75,16 +80,17 @@ final class Transcriber {
 
     func finish() {
         guard completion != nil, !stopped, let options else { return }
-        stopped = true
         guard pcm.count >= DictationPCM.minimumBytes else {
             fail(AppError.message("No speech captured. Hold the shortcut a little longer."))
             return
         }
-        if options.connection.transport == .realtime {
-            deadline(20)
+        let realtime = options.connection.transport == .realtime
+        let end = SuspendingClock.now + .seconds(realtime ? 20 : 45)
+        finishBy = end
+        deadline(end)
+        if realtime {
             pump()
         } else {
-            deadline(45)
             upload = Task { [weak self, pcm] in
                 do {
                     let text = try await OpenAI.upload(pcm, options: options)
@@ -115,11 +121,11 @@ final class Transcriber {
         earlyResults.removeAll()
     }
 
-    private func deadline(_ seconds: UInt64) {
+    private func deadline(_ end: SuspendingClock.Instant) {
         timer?.cancel()
-        timer = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: seconds * 1_000_000_000) } catch { return }
-            guard let self else { return }
+        timer = Task { [weak self, sleepUntil] in
+            do { try await sleepUntil(end) } catch { return }
+            guard !Task.isCancelled, let self else { return }
             if self.completion != nil {
                 self.fail(AppError.message("Transcription timed out. Check your connection."))
             } else { self.close() }
@@ -133,7 +139,7 @@ final class Transcriber {
         upload = nil
         earlyResults.removeAll()
         // Keep the authenticated session warm briefly. No idle audio is sent.
-        if socket != nil && itemID != nil { deadline(UInt64(Self.warmMinutes * 60)) } else { close() }
+        if socket != nil && itemID != nil { deadline(.now + .seconds(Self.warmMinutes * 60)) } else { close() }
         callback?(.success(text.trimmed))
     }
 
@@ -150,7 +156,9 @@ final class Transcriber {
             opened = Date()
             ws.priority = URLSessionTask.highPriority
             ws.maximumMessageSize = 2 * 1024 * 1024
-            deadline(12)
+            // A replay handshake and its final reply share the original key-up budget.
+            let handshake = SuspendingClock.now + .seconds(12)
+            deadline(min(handshake, finishBy ?? handshake))
             ws.resume()
             let update = try OpenAI.sessionUpdate(config)
             Task { [weak self] in
@@ -237,8 +245,9 @@ final class Transcriber {
         case "session.updated", "transcription_session.updated":
             ready = true
             canAppend = true
-            if completion == nil { deadline(UInt64(Self.warmMinutes * 60)) }
-            else if !stopped { timer?.cancel() }
+            if completion == nil { deadline(.now + .seconds(Self.warmMinutes * 60)) }
+            else if let finishBy { deadline(finishBy) }
+            else { timer?.cancel() }
             onReady?()
             pump()
         case "error", "conversation.item.input_audio_transcription.failed":
