@@ -203,6 +203,23 @@ struct SettingsView: View {
         }
     }
 
+    static func dictionaryRowCount(_ text: String) -> Int {
+        // Match Character.isNewline without building substrings. Counting row
+        // starts treats CRLF just like any other run of separators.
+        var count = 0
+        var atRowStart = true
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x0A...0x0D, 0x85, 0x2028, 0x2029:
+                atRowStart = true
+            default:
+                if atRowStart { count += 1 }
+                atRowStart = false
+            }
+        }
+        return count
+    }
+
     @ViewBuilder private var dictionary: some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("Context").fontWeight(.medium)
@@ -216,7 +233,7 @@ struct SettingsView: View {
             HStack {
                 Text("Custom words").fontWeight(.medium)
                 Spacer()
-                Text("\(app.settings.dictionary.split(whereSeparator: \.isNewline).count) entries")
+                Text("\(Self.dictionaryRowCount(app.settings.dictionary)) entries")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Editor(text: $app.settings.dictionary).frame(height: 220)

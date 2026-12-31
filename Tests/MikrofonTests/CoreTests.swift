@@ -17,6 +17,20 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(SettingsView.versionLabel([:]), "Development")
     }
 
+    @MainActor func testDictionaryRowCountMatchesSplit() {
+        let breaks = ["\n", "\r", "\r\n", "\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}"]
+        var samples = ["", Preset.dictionary, " ", "\t", breaks.joined(), "a b", "a\nb", "a b",
+                       "a\tb\u{E}c\u{84}d\u{86}e\u{2027}f\u{202A}g"]
+        for separator in breaks {
+            samples.append("one\(separator)two")
+            samples.append(["", "  ", "", "\t", "cafe\u{301} → ☕️", "👩‍💻", ""].joined(separator: separator))
+        }
+        for text in samples {
+            XCTAssertEqual(SettingsView.dictionaryRowCount(text), text.split(whereSeparator: \.isNewline).count,
+                           text.debugDescription)
+        }
+    }
+
     func testDefaultsUseFastPath() throws {
         let prefs = Preferences()
         XCTAssertEqual(prefs.cleanup, .instant)
