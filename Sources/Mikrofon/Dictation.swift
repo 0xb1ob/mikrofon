@@ -71,6 +71,7 @@ final class Dictation: ObservableObject {
     var resetWidget: (() -> Void)?
 
     private let mic: AudioInput
+    private let prepareVocabulary: @MainActor (String) async -> Vocabulary
     private let pin: @MainActor (DictationRecord) async -> Clipdeck.Result
     var showUndelivered: ((String) -> Void)?
     private let captureFocus: @MainActor () -> Task<FocusTarget?, Never>
@@ -83,7 +84,7 @@ final class Dictation: ObservableObject {
     private var turn = UUID()
     private var target: Task<FocusTarget?, Never>?
     private var autoStop: Task<Void, Never>?
-    private var delivery: Task<Void, Never>?
+    private(set) var delivery: Task<Void, Never>?
     private var feedback: Task<Void, Never>?
     private var earlyCleanup: CleanupStart?
     private var stoppedAt = 0.0
@@ -106,6 +107,7 @@ final class Dictation: ObservableObject {
     }
 
     init(settings: Preferences = .load(), mic: AudioInput = Microphone(),
+         prepareVocabulary: @escaping @MainActor (String) async -> Vocabulary = Vocabulary.prepared,
          pin: @escaping @MainActor (DictationRecord) async -> Clipdeck.Result = {
              await Clipdeck.save($0, to: Clipdeck.discover())
          },
@@ -115,6 +117,7 @@ final class Dictation: ObservableObject {
          }) {
         self.settings = settings
         self.mic = mic
+        self.prepareVocabulary = prepareVocabulary
         self.pin = pin
         self.captureFocus = captureFocus
         self.sendOutput = sendOutput
@@ -356,10 +359,10 @@ final class Dictation: ObservableObject {
         let finalTime = ProcessInfo.processInfo.systemUptime
         let latency = Int((finalTime - stoppedAt) * 1000)
         if !snapshot.warmUp { transcriber.cancel() }
-        delivery = Task { [weak self, target] in
-            guard let self, self.turn == id else { return }
-            let vocabulary = await Vocabulary.prepared(snapshot.dictionary)
-            guard !Task.isCancelled && self.turn == id else { return }
+        delivery = Task { [weak self, target, prepareVocabulary] in
+            guard self?.turn == id else { return }
+            let vocabulary = await prepareVocabulary(snapshot.dictionary)
+            guard let self, !Task.isCancelled, self.turn == id else { return }
             var text = TextProcessing.finish(raw, cleanup: snapshot.cleanup, vocabulary: vocabulary)
             var note = ""
             if let cleanup, !text.isEmpty {
