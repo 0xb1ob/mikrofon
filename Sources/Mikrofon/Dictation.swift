@@ -358,7 +358,9 @@ final class Dictation: ObservableObject {
         if !snapshot.warmUp { transcriber.cancel() }
         delivery = Task { [weak self, target] in
             guard let self, self.turn == id else { return }
-            var text = TextProcessing.finish(raw, settings: snapshot)
+            let vocabulary = await Vocabulary.prepared(snapshot.dictionary)
+            guard !Task.isCancelled && self.turn == id else { return }
+            var text = TextProcessing.finish(raw, cleanup: snapshot.cleanup, vocabulary: vocabulary)
             var note = ""
             if let cleanup, !text.isEmpty {
                 self.phase = .cleaning
@@ -369,7 +371,7 @@ final class Dictation: ObservableObject {
                     } else {
                         cleaned = try await cleanup.run(raw, settings: snapshot)
                     }
-                    text = Vocabulary.compiled(snapshot.dictionary).apply(to: cleaned)
+                    text = vocabulary.apply(to: cleaned)
                     note = " · AI \(Int((ProcessInfo.processInfo.systemUptime - finalTime) * 1000)) ms"
                 } catch {
                     note = " · AI unavailable, used Instant"

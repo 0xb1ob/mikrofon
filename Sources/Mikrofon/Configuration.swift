@@ -195,7 +195,7 @@ struct SessionOptions: Equatable {
         endpoint = try Endpoint(connection.endpoint)
         guard !key.isEmpty || endpoint.isLocal else { throw AppError.message("Add your API key in Connection.") }
         apiKey = key
-        words = Vocabulary.compiled(settings.dictionary).keywords
+        words = Vocabulary.hints(settings.dictionary, prewarm: true)
         cleanup = settings.cleanup != .off
     }
 

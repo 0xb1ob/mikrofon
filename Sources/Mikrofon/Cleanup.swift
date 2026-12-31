@@ -119,7 +119,7 @@ struct AICleanup {
         let prompt = instructions
             .replacingOccurrences(of: "{{agentName}}", with: "Mikrofon")
             .replacingOccurrences(of: "{{context}}", with: settings.connection.context)
-            .replacingOccurrences(of: "{{vocabulary}}", with: Vocabulary.compiled(settings.dictionary).keywords.joined(separator: ", "))
+            .replacingOccurrences(of: "{{vocabulary}}", with: Vocabulary.hints(settings.dictionary).joined(separator: ", "))
         let escaped = text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
