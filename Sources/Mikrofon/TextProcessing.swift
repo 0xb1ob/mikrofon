@@ -22,7 +22,7 @@ final class Vocabulary {
         guard !Task.isCancelled else { return nil }
         let entry = Snapshot.lookup(source)
         if let value = entry.ready { return value }
-        return await prepare(enqueue: { Snapshot.queue.async(execute: $0) }) { entry.compiled() }
+        return await prepare(enqueue: { finalQueue(for: source).async(execute: $0) }) { entry.compiled() }
     }
 
     // Dispatch blocks don't inherit the waiting task's cancellation. Each final
@@ -40,6 +40,14 @@ final class Vocabulary {
         } onCancel: {
             cancelled.withLock { $0 = true }
         }
+    }
+
+    // A small final shouldn't queue behind an unrelated dictionary still prewarming.
+    // Allow one extra build at a time. The snapshot lock still shares a concurrent
+    // prewarm of the same source. Bound the size check even for bridged strings.
+    static func finalQueue(for source: String) -> DispatchQueue {
+        let limit = 4 * 1024
+        return source.utf8.prefix(limit + 1).count <= limit ? Snapshot.smallFinals : Snapshot.queue
     }
 
     static func compiled(_ source: String) -> Vocabulary {
@@ -251,6 +259,7 @@ private extension Vocabulary {
         private static var recent = [Snapshot]()
         private static var pending: Snapshot?
         static let queue = DispatchQueue(label: "Mikrofon.vocabulary", qos: .userInitiated)
+        static let smallFinals = DispatchQueue(label: "Mikrofon.vocabulary.smallFinals", qos: .userInitiated)
         private static let worker: DispatchSourceUserDataAdd = {
             // Dispatch coalesces signals during a build. Only the latest request waits.
             let source = DispatchSource.makeUserDataAddSource(queue: queue)
