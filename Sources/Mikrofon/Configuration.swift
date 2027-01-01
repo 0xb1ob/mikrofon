@@ -117,6 +117,9 @@ struct Connection: Codable, Equatable {
         languages.lowercased().split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
     }
 
+    var sendsRealtimeKeywords: Bool { model == "gpt-live-transcribe" || model == "gpt-transcribe" }
+    var sendsRealtimePrompt: Bool { model != "gpt-realtime-whisper" }
+
     func validated() throws -> Connection {
         var copy = self
         copy.endpoint = try Endpoint(endpoint).base
@@ -205,6 +208,16 @@ struct SessionOptions: Equatable {
             hints.append("Dictation for written text in the speaker’s original language, with natural punctuation, sentence capitalization and no hesitation sounds.")
         }
         return hints.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// Ignore only local hints. Context and cleanup affect the session through its prompt.
+    func canReuseRealtimeSession(with other: Self) -> Bool {
+        guard connection.transport == .realtime, endpoint == other.endpoint, apiKey == other.apiKey else { return false }
+        var config = connection
+        if !config.sendsRealtimePrompt { config.context = other.connection.context }
+        return config == other.connection &&
+            (!config.sendsRealtimePrompt || cleanup == other.cleanup) &&
+            (!config.sendsRealtimeKeywords || words == other.words)
     }
 
     func request() throws -> URLRequest {

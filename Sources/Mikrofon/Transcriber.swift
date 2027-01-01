@@ -41,7 +41,10 @@ final class Transcriber {
     /// Warm up once on launch or setup. Idle sessions expire without reconnecting.
     func prepare(_ config: SessionOptions) {
         guard completion == nil, config.connection.transport == .realtime else { return }
-        if options == config && socket != nil { return }
+        if socket != nil, options?.canReuseRealtimeSession(with: config) == true {
+            options = config
+            return
+        }
         close()
         options = config
         finishBy = nil
@@ -51,7 +54,9 @@ final class Transcriber {
     func begin(_ config: SessionOptions, completion: @escaping Completion) {
         precondition(self.completion == nil)
         timer?.cancel()
-        if config != options || Date().timeIntervalSince(opened) > 45 * 60 { close() }
+        if options?.canReuseRealtimeSession(with: config) != true || Date().timeIntervalSince(opened) > 45 * 60 {
+            close()
+        }
         options = config
         self.completion = completion
         pcm = Data()

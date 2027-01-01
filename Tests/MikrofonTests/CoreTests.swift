@@ -57,6 +57,52 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(json.value(forKeyPath: "session.audio.input.transcription.languages"))
     }
 
+    func testRealtimeReusePreservesConnectionAndModelSettings() throws {
+        var prefs = Preferences()
+        prefs.connection.endpoint = "http://127.0.0.1:9000/v1"
+        prefs.connection.languages = "en, fr"
+        prefs.connection.context = "Old context"
+        prefs.dictionary = "alias -> Old"
+        for model in ["gpt-live-transcribe", "gpt-transcribe", "gpt-realtime-whisper", "gpt-4o-transcribe", "local-asr"] {
+            prefs.connection.model = model
+            let original = try SessionOptions(prefs, key: "fixture")
+            XCTAssertEqual(original.words, ["Old"])
+            XCTAssertEqual(original.connection.context, "Old context")
+            XCTAssertTrue(original.cleanup)
+            let keywords = model == "gpt-live-transcribe" || model == "gpt-transcribe"
+            let prompt = model != "gpt-realtime-whisper"
+            let json = try OpenAI.sessionUpdate(original)
+            let event = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? NSDictionary)
+            let fields = try XCTUnwrap(event.value(forKeyPath: "session.audio.input.transcription") as? NSDictionary)
+            XCTAssertEqual(fields["keywords"] as? [String], keywords ? ["Old"] : nil)
+            XCTAssertEqual(fields["prompt"] as? String, prompt ? original.prompt : nil)
+            XCTAssertEqual(fields["languages"] as? [String], keywords ? ["en", "fr"] : nil)
+            XCTAssertEqual(fields["language"] as? String, keywords ? nil : "en")
+
+            func reusable(_ edit: (inout Preferences) -> Void) throws -> Bool {
+                var changed = prefs
+                edit(&changed)
+                let next = try SessionOptions(changed, key: "fixture")
+                let result = original.canReuseRealtimeSession(with: next)
+                XCTAssertEqual(result, next.canReuseRealtimeSession(with: original), model)
+                return result
+            }
+            XCTAssertTrue(try reusable { _ in }, model)
+            XCTAssertFalse(try original.canReuseRealtimeSession(with: SessionOptions(prefs, key: "other")), model)
+            XCTAssertFalse(try reusable { $0.connection.endpoint += "/other" }, model)
+            XCTAssertFalse(try reusable { $0.connection.model = "other" }, model)
+            XCTAssertFalse(try reusable { $0.connection.delay = .high }, model)
+            XCTAssertFalse(try reusable { $0.connection.languages = "es" }, model)
+            XCTAssertFalse(try reusable { $0.connection.languages = "en, es" }, model)
+            XCTAssertEqual(try reusable { $0.dictionary = "" }, !keywords, model)
+            XCTAssertEqual(try reusable { $0.connection.context = "" }, !prompt, model)
+            XCTAssertEqual(try reusable { $0.cleanup = .off }, !prompt, model)
+            if model != "gpt-live-transcribe" {
+                XCTAssertFalse(try reusable { $0.connection.transport = .upload }, model)
+            }
+        }
+    }
+
     func testEndpointValidation() throws {
         var embedded = try XCTUnwrap(URLComponents(string: "https://host.test"))
         embedded.user = "example"

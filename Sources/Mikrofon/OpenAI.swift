@@ -27,15 +27,14 @@ enum OpenAI {
         if config.model == "gpt-live-transcribe" || config.model == "gpt-realtime-whisper" {
             transcription["delay"] = config.delay.rawValue
         }
-        if config.model == "gpt-live-transcribe" || config.model == "gpt-transcribe" {
+        if config.sendsRealtimeKeywords {
             if !options.words.isEmpty { transcription["keywords"] = options.words }
             if !config.languageCodes.isEmpty { transcription["languages"] = config.languageCodes }
-            if !options.prompt.isEmpty { transcription["prompt"] = options.prompt }
         } else {
             transcription["language"] = config.languageCodes.first
-            if config.model != "gpt-realtime-whisper" && !options.prompt.isEmpty {
-                transcription["prompt"] = options.prompt
-            }
+        }
+        if config.sendsRealtimePrompt && !options.prompt.isEmpty {
+            transcription["prompt"] = options.prompt
         }
         let input: [String: Any] = [
             "format": ["type": "audio/pcm", "rate": DictationPCM.sampleRate],
