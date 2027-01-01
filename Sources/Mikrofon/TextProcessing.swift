@@ -148,13 +148,18 @@ final class Vocabulary {
         var lengths = [[Int]](repeating: [], count: 128)
         var excluded = Set<Unicode.Scalar>()
         var skipped = 0
+        var skippedBytes = 0
         for key in keys {
             let bytes = key.utf8
             guard bytes.count <= 128, let first = bytes.first else { return nil }
             if !bytes.allSatisfy({ $0 < 128 }) {
-                // Bound extra setup for dictionaries made up of Unicode keys.
-                guard skipped < 64, let required = key.unicodeScalars.first(where: isRequiredLetter) else { return nil }
+                // Many spellings can require the same letter. Bound the scalar
+                // scan separately from the set retained for transcript checks.
+                skippedBytes += bytes.count
+                guard skippedBytes <= 128 * 1024,
+                      let required = key.unicodeScalars.first(where: isRequiredLetter) else { return nil }
                 excluded.insert(required)
+                guard excluded.count <= 1024 else { return nil }
                 skipped += 1
                 continue
             }
@@ -164,6 +169,12 @@ final class Vocabulary {
             // ICU when many different lengths share an initial (e.g. !, !!, …).
             guard lengths[index].count < keys.count / 64 else { return nil }
             lengths[index].append(bytes.count)
+        }
+        // At most 64 skipped keys can contribute to the original size and
+        // lookup limits, even if they come after the ASCII keys in sort order.
+        if skipped > 64 {
+            let budget = keys.count - skipped + 64
+            guard budget >= 256, lengths.allSatisfy({ $0.count <= budget / 64 }) else { return nil }
         }
         return IndexedLengths(byInitial: lengths, excluded: excluded)
     }
