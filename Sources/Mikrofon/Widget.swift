@@ -103,6 +103,7 @@ final class WidgetFace: NSView {
     var press: (() -> Void)?
     private var bars = Array(repeating: 0.0, count: 9)
     private(set) var ticker: Timer?
+    private(set) var waitingSymbol: NSImage?
     private var step = 0
     private var hovering = false
     private let coral = NSColor(srgbRed: 1.0, green: 0.43, blue: 0.35, alpha: 1)
@@ -119,6 +120,7 @@ final class WidgetFace: NSView {
     private func resetAnimation() {
         ticker?.invalidate()
         ticker = nil
+        waitingSymbol = nil
         guard isPresented else { return }
         bars = Array(repeating: 0, count: 9)
         step = 0
@@ -140,8 +142,19 @@ final class WidgetFace: NSView {
         setAccessibilityRole(.button)
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseEnteredAndExited],
                                        owner: self, userInfo: nil))
+        NotificationCenter.default.addObserver(self, selector: #selector(systemColorsChanged),
+                                               name: NSColor.systemColorsDidChangeNotification, object: nil)
     }
     required init?(coder: NSCoder) { nil }
+    @objc private func systemColorsChanged(_ notification: Notification) { waitingSymbol = nil }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        waitingSymbol = nil
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        waitingSymbol = nil
+    }
     override func accessibilityPerformPress() -> Bool { press?(); return true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
@@ -172,7 +185,7 @@ final class WidgetFace: NSView {
                 NSBezierPath(ovalIn: NSRect(x: 7, y: 6, width: 22, height: 22)).fill()
                 NSColor.white.setFill()
                 NSBezierPath(roundedRect: NSRect(x: 14, y: 13, width: 8, height: 8), xRadius: 1.8, yRadius: 1.8).fill()
-            } else { symbol("mic.fill", x: 18, color: .white) }
+            } else { drawSymbol(symbol("mic.fill", color: .white), x: 18) }
             let rest: [Double] = [4, 7, 12, 8, 18, 13, 6, 10, 4]
             for i in bars.indices {
                 let h = phase == .recording ? 3 + bars[i] * 19 : rest[i]
@@ -182,7 +195,11 @@ final class WidgetFace: NSView {
             }
         case .transcribing, .cleaning:
             let tint = phase == .cleaning ? NSColor.systemYellow : NSColor.systemTeal
-            symbol(phase == .cleaning ? "wand.and.stars" : "text.alignleft", x: 19, color: tint)
+            // Only the dots animate. Keep the native symbol for this visible wait.
+            if waitingSymbol == nil {
+                waitingSymbol = symbol(phase == .cleaning ? "wand.and.stars" : "text.alignleft", color: tint)
+            }
+            drawSymbol(waitingSymbol, x: 19)
             for i in 0..<5 {
                 let a = 0.55 + 0.45 * cos(Double(step - i) * .pi / 4)
                 tint.withAlphaComponent(a).setFill()
@@ -197,17 +214,21 @@ final class WidgetFace: NSView {
     }
 
     private func badge(_ name: String, _ text: String, _ color: NSColor) {
-        symbol(name, x: 17, color: color)
+        drawSymbol(symbol(name, color: color), x: 17)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white]
         let size = text.size(withAttributes: attributes)
         text.draw(at: NSPoint(x: 54 - size.width / 2, y: 17 - size.height / 2), withAttributes: attributes)
     }
 
-    private func symbol(_ name: String, x: CGFloat, color: NSColor) {
+    private func symbol(_ name: String, color: NSColor) -> NSImage? {
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
             .applying(.init(paletteColors: [color]))
-        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) else { return }
+        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+    }
+
+    private func drawSymbol(_ image: NSImage?, x: CGFloat) {
+        guard let image else { return }
         image.draw(at: NSPoint(x: x - image.size.width / 2, y: 17 - image.size.height / 2),
                    from: .zero, operation: .sourceOver, fraction: 1)
     }
