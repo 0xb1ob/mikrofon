@@ -135,15 +135,22 @@ final class Vocabulary {
         return String(output)
     }
 
-    // Large alternations try thousands of literals at every boundary. For ASCII
-    // keys we can probe the existing map by first byte and distinct length,
-    // longest first. Bound the work per position even for very long aliases.
-    private static func indexLengths(_ keys: [String]) -> [[Int]]? {
+    // Large alternations try thousands of literals at every boundary. Use the
+    // regex's lowercased, longest-first keys to index ASCII candidates by
+    // first byte and distinct length. Bound the work for very long aliases.
+    static func indexLengths(_ keys: [String]) -> [[Int]]? {
         guard keys.count >= 256 else { return nil }
         var lengths = [[Int]](repeating: [], count: 128)
+        var skipped = 0
         for key in keys {
             let bytes = key.utf8
-            guard bytes.count <= 128, bytes.allSatisfy({ $0 < 128 }), let first = bytes.first else { return nil }
+            guard bytes.count <= 128, let first = bytes.first else { return nil }
+            if !bytes.allSatisfy({ $0 < 128 }) {
+                // Bound extra setup for dictionaries made up of Unicode keys.
+                guard skipped < 64, key.unicodeScalars.contains(where: cannotMatchIndexedText) else { return nil }
+                skipped += 1
+                continue
+            }
             let index = Int(first)
             if lengths[index].last == bytes.count { continue }
             // A hash lookup costs more than a failed literal comparison. Keep
@@ -152,6 +159,17 @@ final class Vocabulary {
             lengths[index].append(bytes.count)
         }
         return lengths
+    }
+
+    // These lowercase Latin-1 letters and CJK ideographs fold to themselves,
+    // outside ASCII and the six separators below. A single such scalar rules
+    // out the entire literal. Others (e.g. ß, ſ, ﬀ) can match ASCII and consume a
+    // longer regex match even when there's no replacement for that spelling.
+    private static func cannotMatchIndexedText(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x00E0...0x00F6, 0x00F8...0x00FF, 0x4E00...0x9FFF: return true
+        default: return false
+        }
     }
 
     // These marks are outside the regex's word class and cannot occur in an
