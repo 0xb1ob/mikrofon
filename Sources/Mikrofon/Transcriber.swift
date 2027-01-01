@@ -212,6 +212,17 @@ final class Transcriber {
         return pending >= DictationPCM.packetBytes || (stopped && pending > 0)
     }
 
+    private var nextPacketEnd: Int {
+        // Drain whole seconds already queued for OpenAI live (64,047 bytes
+        // including Base64 and JSON). Keep the 200 ms cap for smaller queues
+        // and custom providers, which may have lower message limits.
+        let second = DictationPCM.bytesPerSecond
+        if pcm.count - offset >= second, let options, pipelineAudio(options) {
+            return offset + second
+        }
+        return min(pcm.count, offset + second / 5)
+    }
+
     private func pump() {
         guard let ws = socket, canAppend, !sending, !committed, completion != nil,
               hasPacket || (stopped && ready) else { return }
@@ -223,7 +234,7 @@ final class Transcriber {
                 // commit immediately after the last in-flight frame.
                 while self.socket === ws && self.completion != nil {
                     if self.hasPacket {
-                        let end = min(self.pcm.count, self.offset + DictationPCM.bytesPerSecond / 5)
+                        let end = self.nextPacketEnd
                         let audio = self.pcm[self.offset..<end].base64EncodedString()
                         self.offset = end
                         try await ws.send(.string(#"{"type":"input_audio_buffer.append","audio":"\#(audio)"}"#))

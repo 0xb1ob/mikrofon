@@ -5,7 +5,7 @@ Mikrofon measures transcription time from the stop action to the final transcrip
 ## How the audio travels
 
 1. Core Audio captures mono PCM16 at 24 kHz. Each input callback hands off 20 ms of audio. Device setup and disposal run away from the UI thread.
-2. Realtime normally groups four buffers into an 80 ms network write. The last partial group flushes when you stop. There is no wait for silence.
+2. Realtime normally groups four buffers into an 80 ms network write. When at least a second is already queued, GPT-Live-Transcribe at OpenAI sends a full second per write. Smaller queues and other providers keep the 200 ms maximum. The last partial group flushes when you stop. There is no wait for silence.
 3. For GPT-Live-Transcribe at OpenAI, buffered audio can follow the session configuration on the authenticated WebSocket while acknowledgement is in transit. Other endpoints wait for acknowledgement before receiving audio.
 4. A single writer drains the queue before committing. The commit always waits for session acknowledgement. Only a final transcript matching the committed item goes to delivery. A dropped connection can be retried once before commit.
 5. Instant reuses its dictionary matcher and cleanup rules. Delivery checks the original field and selection, then inserts via Accessibility or process-targeted Unicode keyboard events. A matching caret movement confirms the edit. No clipboard access is needed.

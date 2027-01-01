@@ -89,13 +89,16 @@ private final class Peer {
         let final = finalType
         var sentUpdate = false
         var packets = Data()
+        var sizes = [Int]()
         var acknowledged = false
         peer.handler = { conn, event, _ in
             switch event["type"] as? String {
             case "session.update": sentUpdate = true
             case "input_audio_buffer.append":
                 XCTAssertTrue(sentUpdate)
-                packets.append(Data(base64Encoded: event["audio"] as! String)!)
+                let packet = Data(base64Encoded: event["audio"] as! String)!
+                sizes.append(packet.count)
+                packets.append(packet)
                 if packets.count == input.count {
                     // Withhold the acknowledgement until all the queued audio
                     // is in. An early commit would be observed during this gap.
@@ -106,6 +109,8 @@ private final class Peer {
                 }
             case "input_audio_buffer.commit":
                 XCTAssertTrue(acknowledged)
+                // Four full seconds of backlog, then the usual 200 ms cap.
+                XCTAssertEqual(sizes, [48_000, 48_000, 48_000, 48_000, 9_600, 9_600])
                 XCTAssertEqual(packets, input)
                 Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "one"])
                 Peer.send(conn, ["type": final, "item_id": "one", "transcript": "Complete"])
@@ -130,7 +135,8 @@ private final class Peer {
         let stream = Transcriber()
         defer { stream.cancel() }
         var acknowledged = false
-        let sent = expectation(description: "Sent audio to configured provider")
+        let sent = expectation(description: "Custom provider keeps 200 ms appends")
+        sent.expectedFulfillmentCount = 5
         peer.handler = { conn, event, _ in
             switch event["type"] as? String {
             case "session.update":
@@ -140,13 +146,41 @@ private final class Peer {
                 }
             case "input_audio_buffer.append":
                 XCTAssertTrue(acknowledged)
+                XCTAssertEqual(Data(base64Encoded: event["audio"] as! String)?.count, 9_600)
                 sent.fulfill()
             default: XCTFail("Unexpected message")
             }
         }
         stream.begin(options) { _ in XCTFail("No final expected") }
-        stream.append(Data(repeating: 42, count: DictationPCM.packetBytes))
+        stream.append(Data(repeating: 42, count: DictationPCM.bytesPerSecond))
         await fulfillment(of: [sent], timeout: 3)
+    }
+
+    func testBacklogIsNotReplayedAfterCommit() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let stream = Transcriber(pipelineAudio: { _ in true })
+        defer { stream.cancel() }
+        let committed = expectation(description: "Dropped after commit")
+        let failed = expectation(description: "Ended without reconnecting")
+        peer.handler = { conn, event, attempt in
+            XCTAssertEqual(attempt, 1)
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.commit":
+                committed.fulfill()
+                conn.forceCancel()
+            default: break
+            }
+        }
+        stream.begin(options) { result in
+            if case .success = result { XCTFail("Expected disconnect") }
+            failed.fulfill()
+        }
+        stream.append(Data(repeating: 42, count: 2 * DictationPCM.bytesPerSecond))
+        stream.finish()
+        await fulfillment(of: [committed, failed], timeout: 3, enforceOrder: true)
     }
 
     func testShortLastCaptureFlushesBeforeCommit() async throws {
@@ -278,11 +312,13 @@ private final class Peer {
         await fulfillment(of: [done], timeout: 3)
     }
 
-    func testReconnectBeforeCommit() async throws {
+    func testReconnectBeforeCommitReplaysBacklogAndFlushesTail() async throws {
         let peer = try Peer()
         defer { peer.stop() }
         let options = try await peer.run()
-        let full = Data(repeating: 72, count: 7680)
+        let count = 2 * DictationPCM.bytesPerSecond + DictationPCM.captureBytes
+        let full = Data((0..<count).map { UInt8($0 % 251) })
+        var replay = Data()
         let final = finalType
         peer.handler = { conn, event, attempt in
             switch event["type"] as? String {
@@ -290,23 +326,30 @@ private final class Peer {
             case "input_audio_buffer.append":
                 if attempt == 1 { conn.forceCancel(); return }
                 XCTAssertEqual(attempt, 2)
-                XCTAssertEqual(event["audio"] as? String, full.base64EncodedString())
-                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.delta", "delta": "recovered"])
+                if replay.isEmpty {
+                    Peer.send(conn, ["type": "conversation.item.input_audio_transcription.delta", "delta": "recovered"])
+                }
+                replay.append(Data(base64Encoded: event["audio"] as! String)!)
             case "input_audio_buffer.commit":
+                XCTAssertEqual(attempt, 2)
+                XCTAssertEqual(replay, full)
                 Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "second"])
                 Peer.send(conn, ["type": final, "item_id": "second", "transcript": "recovered"])
             default: break
             }
         }
-        let stream = Transcriber()
+        let stream = Transcriber(pipelineAudio: { _ in true })
         defer { stream.cancel() }
         let done = expectation(description: "One complete turn after connection loss")
+        stream.onReady = { [weak stream] in
+            stream?.onReady = nil
+            stream?.append(full)
+        }
         stream.onPartial = { [weak stream] _ in stream?.finish() }
         stream.begin(options) { result in
             XCTAssertEqual(try? result.get(), "recovered")
             done.fulfill()
         }
-        stream.append(full)
         await fulfillment(of: [done], timeout: 4)
     }
 
