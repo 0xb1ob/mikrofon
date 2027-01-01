@@ -99,20 +99,24 @@ final class Vocabulary {
         literals = entries
         // Each byte here is one Character and a literal in the ICU alternation.
         // Hyphens (Wi-Fi, USB-C) are outside character classes.
-        let plainKeys = entries.keys.allSatisfy { key in
+        func isPlain(_ key: String) -> Bool {
             !key.isEmpty && key.utf8.allSatisfy { byte in
                 (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) ||
                     (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) ||
                     byte == UInt8(ascii: " ") || byte == UInt8(ascii: "-")
             }
         }
-        let keys = plainKeys
+        // For mixed keys, count Characters once per key. Grouping keeps
+        // the same order within each length as the stable sort.
+        let allPlain = entries.keys.allSatisfy(isPlain)
+        let keys = allPlain
             ? entries.keys.sorted { $0.utf8.count > $1.utf8.count }
-            : entries.keys.sorted { $0.count > $1.count }
+            : Dictionary(grouping: entries.keys, by: \.count)
+                .sorted { $0.key > $1.key }.flatMap(\.value)
         asciiLengths = Self.indexLengths(keys)
-        let alternatives = plainKeys
+        let alternatives = allPlain
             ? keys.joined(separator: "|")
-            : keys.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+            : keys.map { isPlain($0) ? $0 : NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
         matcher = alternatives.isEmpty ? nil : try? NSRegularExpression(
             pattern: #"(?<![\p{L}\p{N}\p{M}_])(?:"# + alternatives + #")(?![\p{L}\p{N}\p{M}_])"#,
             options: .caseInsensitive)

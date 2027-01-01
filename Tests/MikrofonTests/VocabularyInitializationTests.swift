@@ -44,6 +44,32 @@ final class VocabularyInitializationTests: XCTestCase {
         XCTAssertEqual(vocabulary.apply(to: "SSS A, ſſſ"), "Phrase, Short")
     }
 
+    func testMixedKeysKeepLiteralLengthsInTheIndexAndRegex() {
+        let aliases = (1000..<1300).map { "id \($0) -> Tag\($0)" }
+        let vocabulary = Vocabulary(aliases.joined(separator: "\n") + #"""
+
+        [x] -> Box
+        [x] y -> Pair
+        a+b -> Plus
+        a-b -> Dash
+        a|b -> Pipe
+        a\b -> Slash
+        Café
+        """#)
+        let input = #"ID 1000, [X] Y, [X], A+B, A-B, A|B, A\B, axb, ID 1299"#
+        let expected = "Tag1000, Pair, Box, Plus, Dash, Pipe, Slash, axb, Tag1299"
+        XCTAssertEqual(vocabulary.apply(to: input), expected)
+        XCTAssertEqual(vocabulary.apply(to: input + ", CAFÉ"), expected + ", Café")
+    }
+
+    func testLongMixedAliasesKeepLongestMatchAndExactSpelling() {
+        let stem = String(repeating: "a", count: 4096)
+        let spelling = "Cafe\u{301}"
+        let vocabulary = Vocabulary("\(stem) -> Stem\n\(stem).+ -> Old\n\(stem).+ → \(spelling)")
+        let output = vocabulary.apply(to: "\(stem).+ \(stem)!")
+        XCTAssertTrue(output.utf8.elementsEqual("\(spelling) Stem!".utf8))
+    }
+
     func testEmptyEntriesProduceNoEmptyAlternative() {
         let empty = Vocabulary(" \t\n -> \nignored -> \n")
         XCTAssertTrue(empty.keywords.isEmpty)
