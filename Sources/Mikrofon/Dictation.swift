@@ -71,7 +71,7 @@ final class Dictation: ObservableObject {
     var resetWidget: (() -> Void)?
 
     private let mic: AudioInput
-    private let prepareVocabulary: @MainActor (String) async -> Vocabulary
+    private let prepareVocabulary: @MainActor (String) async -> Vocabulary?
     private let pin: @MainActor (DictationRecord) async -> Clipdeck.Result
     var showUndelivered: ((String) -> Void)?
     private let captureFocus: @MainActor () -> Task<FocusTarget?, Never>
@@ -107,7 +107,7 @@ final class Dictation: ObservableObject {
     }
 
     init(settings: Preferences = .load(), mic: AudioInput = Microphone(),
-         prepareVocabulary: @escaping @MainActor (String) async -> Vocabulary = Vocabulary.prepared,
+         prepareVocabulary: @escaping @MainActor (String) async -> Vocabulary? = Vocabulary.prepared,
          pin: @escaping @MainActor (DictationRecord) async -> Clipdeck.Result = {
              await Clipdeck.save($0, to: Clipdeck.discover())
          },
@@ -361,8 +361,8 @@ final class Dictation: ObservableObject {
         if !snapshot.warmUp { transcriber.cancel() }
         delivery = Task { [weak self, target, prepareVocabulary] in
             guard self?.turn == id else { return }
-            let vocabulary = await prepareVocabulary(snapshot.dictionary)
-            guard let self, !Task.isCancelled, self.turn == id else { return }
+            guard let vocabulary = await prepareVocabulary(snapshot.dictionary),
+                  let self, !Task.isCancelled, self.turn == id else { return }
             let text: String
             let note: String
             if let cleanup {

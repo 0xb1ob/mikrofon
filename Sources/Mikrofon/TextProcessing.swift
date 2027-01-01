@@ -1,5 +1,6 @@
 import Foundation
 import NaturalLanguage
+import os
 
 /// One preferred spelling or "spoken form -> preferred spelling" per line.
 /// A single non-recursive pass avoids dictionary entries rewriting each other.
@@ -17,11 +18,27 @@ final class Vocabulary {
 
     // A short recording may finish before the worker. Suspend delivery in that
     // case so the main actor can still cancel the turn or start another one.
-    @MainActor static func prepared(_ source: String) async -> Vocabulary {
+    @MainActor static func prepared(_ source: String) async -> Vocabulary? {
+        guard !Task.isCancelled else { return nil }
         let entry = Snapshot.lookup(source)
         if let value = entry.ready { return value }
-        return await withCheckedContinuation { continuation in
-            Snapshot.queue.async { continuation.resume(returning: entry.compiled()) }
+        return await prepare(enqueue: { Snapshot.queue.async(execute: $0) }) { entry.compiled() }
+    }
+
+    // Dispatch blocks don't inherit the waiting task's cancellation. Each final
+    // owns its flag so a retry sharing the snapshot can still build or reuse it.
+    @MainActor static func prepare(enqueue: (@escaping @Sendable () -> Void) -> Void,
+                                   build: @escaping @Sendable () -> Vocabulary) async -> Vocabulary? {
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                enqueue {
+                    let skip = cancelled.withLock { $0 }
+                    continuation.resume(returning: skip ? nil : build())
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
     }
 

@@ -59,8 +59,8 @@ final class VocabularySetupTests: XCTestCase {
         XCTAssertEqual(initial, updated) // A local edit does not require a new connection.
         let fresh = await Vocabulary.prepared(prefs.dictionary)
         let previous = await Vocabulary.prepared(old.dictionary)
-        XCTAssertEqual(fresh.apply(to: "alias"), "Second")
-        XCTAssertEqual(previous.apply(to: "alias"), "First")
+        XCTAssertEqual(fresh?.apply(to: "alias"), "Second")
+        XCTAssertEqual(previous?.apply(to: "alias"), "First")
         XCTAssertEqual(try SessionOptions(prefs, key: "fixture"), updated)
         XCTAssertTrue(fresh === Vocabulary.compiled(prefs.dictionary))
         XCTAssertTrue(previous === Vocabulary.compiled(old.dictionary))
