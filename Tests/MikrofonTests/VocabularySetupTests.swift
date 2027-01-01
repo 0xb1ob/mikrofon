@@ -2,6 +2,32 @@ import XCTest
 @testable import Mikrofon
 
 final class VocabularySetupTests: XCTestCase {
+    func testASCIIFieldsUseFirstAliasAndLastSpelling() {
+        let limit = String(repeating: "x", count: 100)
+        let source = "\tgit hub  ->ignored-> GitHub \t\r\n\t->  CLI\u{B}empty ->\t\u{C}" +
+            "  \t \nread\tme->README\ra.b+ -> $35\nold->->Next\n-\n>\nend->drop->\n" +
+            "\(limit)x\n \t\(limit) "
+        let hints = ["GitHub", "CLI", "README", "$35", "Next", "-", limit]
+        XCTAssertEqual(Vocabulary.hints(source), hints)
+        let full = Vocabulary.compiled(source)
+        XCTAssertEqual(full.keywords, hints)
+        XCTAssertEqual(full.apply(to: "git hub ignored cli empty read\tme a.b+ axb+ old end"),
+                       "GitHub ignored CLI empty README $35 axb+ Next end")
+    }
+
+    func testSparseHintsStillReachLateRowsAndKeepLocalAliases() throws {
+        var prefs = Preferences()
+        let first = (1...99).map { "Term\($0)" }
+        prefs.dictionary = first.joined(separator: "\n") + "\n" +
+            String(repeating: "local -> <local>\r\n \tTerm1\nblank->\t\n", count: 1000) +
+            "late -> unused → \u{a0}Café\u{2003}\u{2028}extra -> Extra"
+        let expected = first + ["Café"]
+        XCTAssertEqual(try SessionOptions(prefs, key: "fixture").words, expected)
+        let full = Vocabulary.compiled(prefs.dictionary)
+        XCTAssertEqual(full.keywords, expected)
+        XCTAssertEqual(full.apply(to: "local late extra"), "<local> Café Extra")
+    }
+
     func testSessionAndCleanupShareOnlyEligibleHints() throws {
         var prefs = Preferences()
         let limit = String(repeating: "🍎", count: 100)

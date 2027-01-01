@@ -28,22 +28,62 @@ final class Vocabulary {
         Snapshot.lookup(source).compiled()
     }
 
+    private static func asciiEntry(_ row: Substring, includeSpoken: Bool) -> (String, String?) {
+        // After splitting lines, only space and tab remain in whitespacesAndNewlines.
+        func trimmed(_ slice: ArraySlice<UInt8>) -> String {
+            var bytes = slice
+            let space = UInt8(ascii: " "), tab = UInt8(ascii: "\t")
+            while bytes.first == space || bytes.first == tab { bytes = bytes.dropFirst() }
+            while bytes.last == space || bytes.last == tab { bytes = bytes.dropLast() }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
+        let bytes = Array(row.utf8)
+        var spoken: String?
+        var start = 0
+        // As with components(separatedBy:), only the first and last fields matter.
+        for i in bytes.indices.dropFirst() where bytes[i] == UInt8(ascii: ">") && bytes[i - 1] == UInt8(ascii: "-") {
+            if includeSpoken && start == 0 { spoken = trimmed(bytes[..<(i - 1)]) }
+            start = i + 1
+        }
+        return (trimmed(bytes[start...]), spoken)
+    }
+
+    private static func eligible(_ word: String, ascii: Bool) -> Bool {
+        if ascii {
+            return word.utf8.count <= 100 && !word.utf8.contains { $0 == UInt8(ascii: "<") || $0 == UInt8(ascii: ">") }
+        }
+        return !word.contains("<") && !word.contains(">") && word.count <= 100
+    }
+
     private static func parse(_ source: String, local: ((String, String?) -> Void)? = nil) -> [String] {
         var words = [String]()
         var seen = Set<String>()
         // String.split materializes every row, even when only the prefix is needed.
         var remaining = source[...]
         while !remaining.isEmpty {
-            let end = remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
+            // LF, VT, FF and CR are the ASCII newlines. On any non-ASCII byte
+            // let Swift find the boundary for the entire row. dropFirst consumes CRLF together.
+            let bytes = remaining.utf8
+            let stop = bytes.firstIndex { $0 >= 0x80 || (0x0A...0x0D).contains($0) } ?? bytes.endIndex
+            let ascii = stop == bytes.endIndex || bytes[stop] < 0x80
+            let end = ascii ? stop : remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
             let row = remaining[..<end]
             remaining = remaining[end...].dropFirst()
             guard !row.isEmpty else { continue }
-            let pair = String(row).replacingOccurrences(of: "→", with: "->").components(separatedBy: "->")
-            guard let word = pair.last?.trimmed, !word.isEmpty else { continue }
-            if words.count < 100, !word.contains("<"), !word.contains(">"), word.count <= 100,
-               seen.insert(word).inserted { words.append(word) }
+            let word: String
+            var spoken: String?
+            if ascii {
+                (word, spoken) = asciiEntry(row, includeSpoken: local != nil)
+            } else {
+                let pair = String(row).replacingOccurrences(of: "→", with: "->").components(separatedBy: "->")
+                word = pair.last?.trimmed ?? ""
+                if local != nil && pair.count > 1 { spoken = pair.first?.trimmed }
+            }
+            guard !word.isEmpty else { continue }
+            if words.count < 100, eligible(word, ascii: ascii), seen.insert(word).inserted { words.append(word) }
             if local == nil && words.count == 100 { break }
-            local?(word, pair.count > 1 ? pair.first?.trimmed : nil)
+            local?(word, spoken)
         }
         return words
     }
@@ -51,7 +91,8 @@ final class Vocabulary {
     init(_ source: String) {
         var entries = [String: String]()
         keywords = Self.parse(source) { word, spoken in
-            if entries[word.lowercased()] == nil { entries[word.lowercased()] = word }
+            let key = word.lowercased()
+            if entries[key] == nil { entries[key] = word }
             if let spoken, !spoken.isEmpty { entries[spoken.lowercased()] = word }
         }
         literals = entries
