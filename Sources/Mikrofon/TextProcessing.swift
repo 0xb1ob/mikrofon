@@ -7,7 +7,7 @@ final class Vocabulary {
     let keywords: [String]
     private let literals: [String: String]
     private let matcher: NSRegularExpression?
-    private let asciiLengths: [[Int]]?
+    private let asciiLengths: IndexedLengths?
 
     // A session needs only the first 100 provider hints. Start building its full
     // local matcher in parallel with the connection and recording.
@@ -121,8 +121,8 @@ final class Vocabulary {
     func apply(to text: String) -> String {
         guard let matcher else { return text }
         if let asciiLengths {
-            if text.utf8.allSatisfy({ $0 < 128 }) { return applyASCII(to: text, lengths: asciiLengths) }
-            if let result = applyPunctuated(to: text, lengths: asciiLengths) { return result }
+            if text.utf8.allSatisfy({ $0 < 128 }) { return applyASCII(to: text, lengths: asciiLengths.byInitial) }
+            if let result = applyRuns(to: text, index: asciiLengths) { return result }
         }
         let input = text as NSString
         let matches = matcher.matches(in: text, range: NSRange(location: 0, length: input.length))
@@ -138,16 +138,23 @@ final class Vocabulary {
     // Large alternations try thousands of literals at every boundary. Use the
     // regex's lowercased, longest-first keys to index ASCII candidates by
     // first byte and distinct length. Bound the work for very long aliases.
-    static func indexLengths(_ keys: [String]) -> [[Int]]? {
+    struct IndexedLengths {
+        let byInitial: [[Int]]
+        let excluded: Set<Unicode.Scalar>
+    }
+
+    static func indexLengths(_ keys: [String]) -> IndexedLengths? {
         guard keys.count >= 256 else { return nil }
         var lengths = [[Int]](repeating: [], count: 128)
+        var excluded = Set<Unicode.Scalar>()
         var skipped = 0
         for key in keys {
             let bytes = key.utf8
             guard bytes.count <= 128, let first = bytes.first else { return nil }
             if !bytes.allSatisfy({ $0 < 128 }) {
                 // Bound extra setup for dictionaries made up of Unicode keys.
-                guard skipped < 64, key.unicodeScalars.contains(where: cannotMatchIndexedText) else { return nil }
+                guard skipped < 64, let required = key.unicodeScalars.first(where: isRequiredLetter) else { return nil }
+                excluded.insert(required)
                 skipped += 1
                 continue
             }
@@ -158,39 +165,59 @@ final class Vocabulary {
             guard lengths[index].count < keys.count / 64 else { return nil }
             lengths[index].append(bytes.count)
         }
-        return lengths
+        return IndexedLengths(byInitial: lengths, excluded: excluded)
     }
 
-    // These lowercase Latin-1 letters and CJK ideographs fold to themselves,
-    // outside ASCII and the six separators below. A single such scalar rules
-    // out the entire literal. Others (e.g. ß, ſ, ﬀ) can match ASCII and consume a
-    // longer regex match even when there's no replacement for that spelling.
-    private static func cannotMatchIndexedText(_ scalar: Unicode.Scalar) -> Bool {
+    // Each skipped key needs at least one of these letters in the folded input.
+    // Others (e.g. ß, ſ, ﬀ) can match ASCII and consume a longer regex match.
+    private static func isRequiredLetter(_ scalar: Unicode.Scalar) -> Bool {
+        foldedLatinLetter(scalar) == scalar || (0x4E00...0x9FFF).contains(scalar.value)
+    }
+
+    // Only Latin-1 letters with a one-scalar, non-ASCII case fold. Excludes
+    // multiplication, division and sharp s, which folds to two ASCII letters.
+    private static func foldedLatinLetter(_ scalar: Unicode.Scalar) -> Unicode.Scalar? {
         switch scalar.value {
-        case 0x00E0...0x00F6, 0x00F8...0x00FF, 0x4E00...0x9FFF: return true
-        default: return false
+        case 0x00C0...0x00D6, 0x00D8...0x00DE: return Unicode.Scalar(scalar.value + 0x20)
+        case 0x00E0...0x00F6, 0x00F8...0x00FF: return scalar
+        default: return nil
         }
     }
 
-    // These marks are outside the regex's word class and cannot occur in an
-    // ASCII key. Check the whole transcript before processing any runs.
-    private func applyPunctuated(to text: String, lengths: [[Int]]) -> String? {
+    private func applyRuns(to text: String, index: IndexedLengths) -> String? {
         let scalars = text.unicodeScalars
-        guard scalars.allSatisfy({ $0.isASCII || "‘’“”–—".unicodeScalars.contains($0) }) else { return nil }
+        // Only accept non-word symbols that fold to themselves and letters
+        // that still rule out every skipped key. Otherwise use ICU throughout.
+        for scalar in scalars where !scalar.isASCII {
+            if let letter = Self.foldedLatinLetter(scalar) {
+                guard !index.excluded.contains(letter) else { return nil }
+            } else if !"‘’“”–—…«»•©®™€£¥°✨🚀👍🙂😊😂".unicodeScalars.contains(scalar) {
+                return nil
+            }
+        }
 
-        // Keep byte offsets local to ASCII runs and copy each separator verbatim.
+        // Keep offsets local to ASCII runs. A letter blocks matches touching
+        // either side, even when the candidate starts or ends in punctuation.
         var start = scalars.startIndex
+        var wordBefore = false
         var output = ""
         for i in scalars.indices where !scalars[i].isASCII {
-            if start < i { output += applyASCII(to: String(scalars[start..<i]), lengths: lengths) }
+            let wordAfter = Self.foldedLatinLetter(scalars[i]) != nil
+            if start < i {
+                output += applyASCII(to: String(scalars[start..<i]), lengths: index.byInitial,
+                                     wordBefore: wordBefore, wordAfter: wordAfter)
+            }
             output.unicodeScalars.append(scalars[i])
+            wordBefore = wordAfter
             start = scalars.index(after: i)
         }
-        if start < scalars.endIndex { output += applyASCII(to: String(scalars[start...]), lengths: lengths) }
+        if start < scalars.endIndex {
+            output += applyASCII(to: String(scalars[start...]), lengths: index.byInitial, wordBefore: wordBefore)
+        }
         return output
     }
 
-    private func applyASCII(to text: String, lengths: [[Int]]) -> String {
+    private func applyASCII(to text: String, lengths: [[Int]], wordBefore: Bool = false, wordAfter: Bool = false) -> String {
         // Only ASCII reaches here, so UTF-8 and UTF-16 offsets agree and the
         // regex's letter/number/mark/underscore class reduces to [a-z0-9_].
         let bytes = Array(text.lowercased().utf8)
@@ -203,10 +230,10 @@ final class Vocabulary {
         var copied = 0
         var start = 0
         scan: while start < bytes.count {
-            if start == 0 || !isWord(bytes[start - 1]) {
+            if start == 0 ? !wordBefore : !isWord(bytes[start - 1]) {
                 for length in lengths[Int(bytes[start])] {
                     let end = start + length
-                    guard end <= bytes.count, end == bytes.count || !isWord(bytes[end]) else { continue }
+                    guard end <= bytes.count, end == bytes.count ? !wordAfter : !isWord(bytes[end]) else { continue }
                     let key = String(decoding: bytes[start..<end], as: UTF8.self)
                     guard let replacement = literals[key] else { continue }
                     output += input.substring(with: NSRange(location: copied, length: start - copied))
