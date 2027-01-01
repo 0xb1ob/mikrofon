@@ -310,6 +310,102 @@ private final class Peer {
         await fulfillment(of: [done], timeout: 4)
     }
 
+    func testReplayAfterStopKeepsOriginalDeadline() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let ready = expectation(description: "First socket ready")
+        let committed = expectation(description: "Replay committed once")
+        let stale = expectation(description: "Superseded timers wake after replay")
+        stale.expectedFulfillmentCount = 3
+        let done = expectation(description: "Original deadline expires")
+        let audio = Data(repeating: 42, count: DictationPCM.bytesPerSecond * 30)
+        var received = 0
+        peer.handler = { conn, event, attempt in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.append":
+                if attempt == 1 { conn.forceCancel(); return }
+                XCTAssertEqual(attempt, 2)
+                received += Data(base64Encoded: event["audio"] as! String)!.count
+            case "input_audio_buffer.commit":
+                XCTAssertEqual(attempt, 2)
+                XCTAssertEqual(received, audio.count)
+                committed.fulfill() // Stay silent until the test fires the timer.
+            default: XCTFail("Unexpected message")
+            }
+        }
+
+        var timers: [(end: SuspendingClock.Instant, wake: CheckedContinuation<Void, Never>)] = []
+        let stream = Transcriber(sleepUntil: { end in
+            try Task.checkCancellation()
+            await withCheckedContinuation { timers.append((end, $0)) }
+            if Task.isCancelled { stale.fulfill() }
+        })
+        defer {
+            stream.cancel()
+            for timer in timers { timer.wake.resume() }
+        }
+        stream.onReady = { ready.fulfill() }
+        var callbacks = 0
+        stream.begin(options) { result in
+            callbacks += 1
+            guard case .failure(let error) = result else { return XCTFail("Expected timeout") }
+            XCTAssertTrue(error.localizedDescription.contains("timed out"))
+            done.fulfill()
+        }
+        await fulfillment(of: [ready], timeout: 3)
+        stream.onReady = nil
+        stream.append(audio)
+        let stop = SuspendingClock.now
+        stream.finish()
+        let stopped = SuspendingClock.now
+        await fulfillment(of: [committed], timeout: 3)
+
+        // Initial handshake, key-up, replay handshake, then the same key-up deadline.
+        XCTAssertEqual(timers.count, 4)
+        guard timers.count == 4 else { return }
+        XCTAssertGreaterThanOrEqual(timers[1].end, stop + .seconds(20))
+        XCTAssertLessThanOrEqual(timers[1].end, stopped + .seconds(20))
+        XCTAssertGreaterThanOrEqual(timers[2].end, stop + .seconds(12))
+        XCTAssertLessThanOrEqual(timers[2].end, SuspendingClock.now + .seconds(12))
+        XCTAssertEqual(timers[3].end, timers[1].end)
+        // Simulate cancelled sleeps returning normally while the turn is still active.
+        while timers.count > 1 { timers.removeFirst().wake.resume() }
+        await fulfillment(of: [stale], timeout: 3)
+        XCTAssertEqual(callbacks, 0)
+        timers.removeLast().wake.resume()
+        await fulfillment(of: [done], timeout: 3)
+        XCTAssertEqual(callbacks, 1)
+    }
+
+    func testDropAfterCommitDoesNotReplay() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let options = try await peer.run()
+        let committed = expectation(description: "Peer receives one commit")
+        let done = expectation(description: "Lost committed turn fails once")
+        peer.handler = { conn, event, attempt in
+            XCTAssertEqual(attempt, 1)
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.commit":
+                committed.fulfill()
+                conn.forceCancel()
+            default: break
+            }
+        }
+        let stream = Transcriber()
+        defer { stream.cancel() }
+        stream.begin(options) { result in
+            if case .success = result { XCTFail("Expected a connection error") }
+            done.fulfill()
+        }
+        stream.append(Data(repeating: 42, count: 7680))
+        stream.finish()
+        await fulfillment(of: [committed, done], timeout: 3, enforceOrder: true)
+    }
+
     func testCancelThenReject() async throws {
         let peer = try Peer()
         defer { peer.stop() }
