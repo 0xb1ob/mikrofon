@@ -252,6 +252,52 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(accepts("AXWindow"))
     }
 
+    func testUploadRequestBytes() throws {
+        var prefs = Preferences()
+        prefs.connection.endpoint = "http://127.0.0.1:9000/v1"
+        prefs.connection.transport = .upload
+        prefs.connection.languages = "en, fr"
+        prefs.connection.context = "Résumé"
+        prefs.cleanup = .off
+        prefs.dictionary = "GitHub\nCafé"
+
+        let pcm = Data([0, 255, 13, 10])
+        let wav = Data([
+            82, 73, 70, 70, 40, 0, 0, 0, 87, 65, 86, 69, // RIFF size, WAVE
+            102, 109, 116, 32, 16, 0, 0, 0, 1, 0, 1, 0, // PCM mono
+            192, 93, 0, 0, 128, 187, 0, 0, 2, 0, 16, 0, // 24 kHz, 16 bit
+            100, 97, 116, 97, 4, 0, 0, 0                // data size
+        ]) + pcm
+        XCTAssertEqual(OpenAI.wave(pcm), wav)
+
+        for model in ["gpt-transcribe", "local-asr"] {
+            prefs.connection.model = model
+            let request = try OpenAI.uploadRequest(pcm, options: SessionOptions(prefs, key: ""))
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.absoluteString, prefs.connection.endpoint + "/audio/transcriptions")
+            let type = try XCTUnwrap(request.value(forHTTPHeaderField: "Content-Type"))
+            let prefix = "multipart/form-data; boundary="
+            XCTAssertTrue(type.hasPrefix(prefix + "Mikrofon-"))
+            let boundary = type.dropFirst(prefix.count)
+            var fields = [("model", model), ("response_format", "json")]
+            if model == "gpt-transcribe" {
+                fields += [("languages[]", "en"), ("languages[]", "fr"),
+                           ("keywords[]", "GitHub"), ("keywords[]", "Café"), ("prompt", "Résumé")]
+            } else {
+                fields += [("language", "en"), ("prompt", "Résumé, GitHub, Café")]
+            }
+            var expected = Data()
+            for (name, value) in fields {
+                expected.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)
+            }
+            expected.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\n".utf8)
+            expected.append(contentsOf: "Content-Type: audio/wav\r\n\r\n".utf8)
+            expected.append(wav)
+            expected.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
+            XCTAssertEqual(request.httpBody, expected)
+        }
+    }
+
     func testAudioPacket() throws {
         XCTAssertEqual(DictationPCM.captureBytes * 50, DictationPCM.bytesPerSecond)
         XCTAssertEqual(DictationPCM.packetBytes, 4 * DictationPCM.captureBytes)

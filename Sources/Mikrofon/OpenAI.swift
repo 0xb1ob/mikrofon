@@ -78,14 +78,13 @@ enum OpenAI {
         return object
     }
 
-    static func wave(_ pcm: Data) -> Data {
-        var data = Data()
+    private static func appendWaveHeader(pcmBytes: Int, to data: inout Data) {
         func write<T: FixedWidthInteger>(_ number: T) {
             var value = number.littleEndian
             withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
         }
         data.append(contentsOf: "RIFF".utf8)
-        write(UInt32(36 + pcm.count))
+        write(UInt32(36 + pcmBytes))
         data.append(contentsOf: "WAVEfmt ".utf8)
         write(UInt32(16))
         write(UInt16(1))
@@ -95,12 +94,17 @@ enum OpenAI {
         write(UInt16(2))
         write(UInt16(16))
         data.append(contentsOf: "data".utf8)
-        write(UInt32(pcm.count))
+        write(UInt32(pcmBytes))
+    }
+
+    static func wave(_ pcm: Data) -> Data {
+        var data = Data()
+        appendWaveHeader(pcmBytes: pcm.count, to: &data)
         data.append(pcm)
         return data
     }
 
-    static func upload(_ pcm: Data, options: SessionOptions) async throws -> String {
+    static func uploadRequest(_ pcm: Data, options: SessionOptions) throws -> URLRequest {
         var request = try options.request()
         let boundary = "Mikrofon-" + UUID().uuidString
         request.httpMethod = "POST"
@@ -123,9 +127,17 @@ enum OpenAI {
         }
         append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\n")
         append("Content-Type: audio/wav\r\n\r\n")
-        body.append(wave(pcm))
-        append("\r\n--\(boundary)--\r\n")
+        appendWaveHeader(pcmBytes: pcm.count, to: &body)
+        let closing = "\r\n--\(boundary)--\r\n"
+        body.reserveCapacity(body.count + pcm.count + closing.utf8.count)
+        body.append(pcm)
+        append(closing)
         request.httpBody = body
+        return request
+    }
+
+    static func upload(_ pcm: Data, options: SessionOptions) async throws -> String {
+        let request = try uploadRequest(pcm, options: options)
         let result = try await post(request)
         guard let text = result["text"] as? String else {
             throw AppError.message("No text in the transcription response.")
