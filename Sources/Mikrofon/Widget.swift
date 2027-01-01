@@ -45,6 +45,17 @@ import AppKit
         UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: savedOrigin)
     }
 
+    override func orderFrontRegardless() {
+        face.isPresented = true
+        super.orderFrontRegardless()
+    }
+
+    override func orderOut(_ sender: Any?) {
+        face.isPresented = false
+        nextMeterUpdate = 0
+        super.orderOut(sender)
+    }
+
     func update(_ state: Phase, tooltip: String) {
         face.phase = state
         face.toolTip = tooltip
@@ -91,31 +102,36 @@ import AppKit
 final class WidgetFace: NSView {
     var press: (() -> Void)?
     private var bars = Array(repeating: 0.0, count: 9)
-    private var ticker: Timer?
+    private(set) var ticker: Timer?
     private var step = 0
     private var hovering = false
     private let coral = NSColor(srgbRed: 1.0, green: 0.43, blue: 0.35, alpha: 1)
     private let mint = NSColor(srgbRed: 0.48, green: 0.94, blue: 0.75, alpha: 1)
 
+    var isPresented = false {
+        didSet { if isPresented != oldValue { resetAnimation() } }
+    }
+
     var phase = Phase.idle {
-        didSet {
-            guard phase != oldValue else { return }
-            ticker?.invalidate()
-            ticker = nil
-            bars = Array(repeating: 0, count: 9)
-            step = 0
-            if phase == .transcribing || phase == .cleaning {
-                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.step += 1
-                        self?.needsDisplay = true
-                    }
-                }
-                RunLoop.main.add(timer, forMode: .common)
-                ticker = timer
+        didSet { if phase != oldValue { resetAnimation() } }
+    }
+
+    private func resetAnimation() {
+        ticker?.invalidate()
+        ticker = nil
+        guard isPresented else { return }
+        bars = Array(repeating: 0, count: 9)
+        step = 0
+        needsDisplay = true
+        guard phase == .transcribing || phase == .cleaning else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.step += 1
+                self?.needsDisplay = true
             }
-            needsDisplay = true
         }
+        RunLoop.main.add(timer, forMode: .common)
+        ticker = timer
     }
 
     override init(frame: NSRect) {
@@ -140,6 +156,8 @@ final class WidgetFace: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        // AppKit can still deliver a redraw queued just before orderOut.
+        guard isPresented else { return }
         let capsule = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 17, yRadius: 17)
         let shade: CGFloat = hovering ? 0.20 : 0.115
         NSColor(srgbRed: shade, green: shade + 0.006, blue: shade + 0.025, alpha: 0.97).setFill()
