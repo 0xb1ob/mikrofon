@@ -41,9 +41,22 @@ final class Vocabulary {
         }
         keywords = words
         literals = entries
-        let keys = entries.keys.sorted { $0.count > $1.count }
+        // Each byte here is one Character and a literal in the ICU alternation.
+        // Hyphens (Wi-Fi, USB-C) are outside character classes.
+        let plainKeys = entries.keys.allSatisfy { key in
+            !key.isEmpty && key.utf8.allSatisfy { byte in
+                (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) ||
+                    (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) ||
+                    byte == UInt8(ascii: " ") || byte == UInt8(ascii: "-")
+            }
+        }
+        let keys = plainKeys
+            ? entries.keys.sorted { $0.utf8.count > $1.utf8.count }
+            : entries.keys.sorted { $0.count > $1.count }
         asciiLengths = Self.indexLengths(keys)
-        let alternatives = keys.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+        let alternatives = plainKeys
+            ? keys.joined(separator: "|")
+            : keys.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
         matcher = alternatives.isEmpty ? nil : try? NSRegularExpression(
             pattern: #"(?<![\p{L}\p{N}\p{M}_])(?:"# + alternatives + #")(?![\p{L}\p{N}\p{M}_])"#,
             options: .caseInsensitive)
