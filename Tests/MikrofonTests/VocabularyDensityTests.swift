@@ -50,8 +50,14 @@ final class VocabularyDensityTests: XCTestCase {
             XCTAssertTrue(vocabulary.apply(to: input).utf8.elementsEqual(reference.apply(to: input).utf8), input)
         }
 
+        let withThai = Vocabulary(rows + "\nตลาด -> Market")
+        let thaiReference = Vocabulary("branch 999 -> Café999\nตลาด -> Market")
+        for input in ["branch 999", "ตลาด", "branch 999 ตลาด"] {
+            XCTAssertTrue(withThai.apply(to: input).utf8.elementsEqual(thaiReference.apply(to: input).utf8), input)
+        }
+
         let dense = plain + (0..<1000).map { "café\($0)" }
-        for key in ["ß foo", "ſ foo", "ﬀ foo", "cafe\u{301}", "ตลาด", "foo🚀"] {
+        for key in ["ß foo", "ſ foo", "ﬀ foo", "cafe\u{301}", "foo🚀"] {
             XCTAssertNil(index(dense + [key]), key)
         }
     }
