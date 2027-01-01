@@ -186,6 +186,19 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(TextProcessing.clean("Um, I, um, think it works."), "I think it works.")
     }
 
+    func testInstantSpacing() {
+        let gap = String(repeating: " \t", count: 2_048)
+        XCTAssertEqual(TextProcessing.clean("Hello\(gap)there"), "Hello there")
+        let huge = String(repeating: gap, count: 256)
+        XCTAssertEqual(TextProcessing.clean("Hello\(huge)!  Next"), "Hello! Next")
+        XCTAssertEqual(TextProcessing.clean("A\tB \tC\t\tD\u{a0}E"), "A\tB C D\u{a0}E")
+        XCTAssertEqual(TextProcessing.clean("Um, hello \t, \tuh, there \t!\t \r\n\t next\t line"),
+                       "Hello there!\r\nnext line")
+        for mark in ",;:.!?" {
+            XCTAssertEqual(TextProcessing.clean("A \t, \t\(mark) B"), "A\(mark) B")
+        }
+    }
+
     func testCleanupOff() {
         var settings = Preferences()
         settings.cleanup = .off
