@@ -168,10 +168,16 @@ final class Vocabulary {
         return IndexedLengths(byInitial: lengths, excluded: excluded)
     }
 
-    // Each skipped key needs at least one of these letters in the folded input.
+    // Each skipped key needs a letter that rules out a match on the indexed path.
     // Others (e.g. ß, ſ, ﬀ) can match ASCII and consume a longer regex match.
     private static func isRequiredLetter(_ scalar: Unicode.Scalar) -> Bool {
-        foldedLatinLetter(scalar) == scalar || (0x4E00...0x9FFF).contains(scalar.value)
+        if scalar.value <= 0xFF { return foldedLatinLetter(scalar) == scalar }
+        // Indexed input has no letters beyond Latin-1 or combining marks.
+        // Even a canonically equivalent fold (e.g. ǰ to j + caron) needs one.
+        switch scalar.properties.generalCategory {
+        case .lowercaseLetter, .otherLetter: return !scalar.properties.changesWhenCaseFolded
+        default: return false
+        }
     }
 
     // Only Latin-1 letters with a one-scalar, non-ASCII case fold. Excludes
