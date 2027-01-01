@@ -224,7 +224,7 @@ final class Vocabulary {
     }
 }
 
-private extension Vocabulary {
+extension Vocabulary {
     // Cache state, hints and matcher construction each have a separate lock.
     // No lookup or hint request waits for an in-progress regex build.
     final class Snapshot: @unchecked Sendable {
@@ -237,16 +237,17 @@ private extension Vocabulary {
         private static let worker: DispatchSourceUserDataAdd = {
             // Dispatch coalesces signals during a build. Only the latest request waits.
             let source = DispatchSource.makeUserDataAddSource(queue: queue)
-            source.setEventHandler {
-                let next = cacheLock.withLock {
-                    defer { pending = nil }
-                    return pending
-                }
-                _ = next?.compiled()
-            }
+            source.setEventHandler { _ = takePending()?.compiled() }
             source.activate()
             return source
         }()
+
+        static func takePending() -> Snapshot? {
+            cacheLock.withLock {
+                defer { pending = nil }
+                return pending
+            }
+        }
 
         static func lookup(_ source: String, prewarm: Bool = false) -> Snapshot {
             let key = source as NSString
@@ -260,11 +261,15 @@ private extension Vocabulary {
                     recent.insert(entry, at: 0)
                     if recent.count > 2 { recent.removeLast() }
                 }
-                if prewarm && !entry.scheduled {
+                if prewarm && pending !== entry {
+                    // Returning to an active or finished prewarm still supersedes the waiting one.
                     pending?.scheduled = false
-                    pending = entry
-                    entry.scheduled = true
-                    worker.add(data: 1)
+                    pending = nil
+                    if !entry.scheduled {
+                        pending = entry
+                        entry.scheduled = true
+                        worker.add(data: 1)
+                    }
                 }
                 return entry
             }
