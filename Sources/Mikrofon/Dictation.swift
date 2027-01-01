@@ -363,24 +363,20 @@ final class Dictation: ObservableObject {
             guard self?.turn == id else { return }
             let vocabulary = await prepareVocabulary(snapshot.dictionary)
             guard let self, !Task.isCancelled, self.turn == id else { return }
-            var text = TextProcessing.finish(raw, cleanup: snapshot.cleanup, vocabulary: vocabulary)
-            var note = ""
-            if let cleanup, !text.isEmpty {
-                self.phase = .cleaning
-                do {
-                    let cleaned: String
-                    if let pending {
-                        cleaned = try await pending.value
-                    } else {
-                        cleaned = try await cleanup.run(raw, settings: snapshot)
-                    }
-                    text = vocabulary.apply(to: cleaned)
-                    note = " · AI \(Int((ProcessInfo.processInfo.systemUptime - finalTime) * 1000)) ms"
-                } catch {
-                    note = " · AI unavailable, used Instant"
+            let text: String
+            let note: String
+            if let cleanup {
+                let result = await self.finishAI(raw, pending: pending, applyDictionary: vocabulary.apply) {
+                    try await cleanup.run($0, settings: snapshot)
                 }
-            } else if snapshot.cleanup == .ai {
-                note = " · Check Cleanup settings, used Instant"
+                guard let result else { return }
+                text = result.text
+                note = result.usedAI
+                    ? " · AI \(Int((ProcessInfo.processInfo.systemUptime - finalTime) * 1000)) ms"
+                    : " · AI unavailable, used Instant"
+            } else {
+                text = TextProcessing.finish(raw, cleanup: snapshot.cleanup, vocabulary: vocabulary)
+                note = snapshot.cleanup == .ai ? " · Check Cleanup settings, used Instant" : ""
             }
             guard !Task.isCancelled && self.turn == id else { return }
             self.target = nil
@@ -411,6 +407,25 @@ final class Dictation: ObservableObject {
                 self.showUndelivered?(text)
             }
         }
+    }
+
+    func finishAI(_ raw: String, pending: Task<String, Error>?, applyDictionary: (String) -> String,
+                  request: @MainActor (String) async throws -> String) async -> (text: String, usedAI: Bool)? {
+        // Dictionary replacements are nonempty. Instant alone can rule out filler-only
+        // input, so defer the dictionary pass until we know which text to deliver.
+        let fallback = TextProcessing.clean(raw)
+        guard !fallback.isEmpty else { return ("", false) }
+        let id = turn
+        phase = .cleaning
+        guard !Task.isCancelled, turn == id else { return nil }
+        let cleaned: String?
+        if let pending {
+            cleaned = try? await pending.value
+        } else {
+            cleaned = try? await request(raw)
+        }
+        guard !Task.isCancelled, turn == id else { return nil }
+        return (applyDictionary(cleaned ?? fallback), cleaned != nil)
     }
 
     func cancel() { abort("Dictation cancelled.", phase: .cancelled) }

@@ -369,6 +369,88 @@ private final class FakeMic: AudioInput {
     }
 }
 
+@MainActor final class DictationCleanupTests: XCTestCase {
+    private let raw = "Um, send  git hub to José."
+    private let vocabulary = Vocabulary("git hub → GitHub\nGitHub → recursive")
+
+    func testOnlySelectedTextGetsOneDictionaryPass() async {
+        for reply in ["José uses git hub.", "", nil] {
+            let controller = Dictation(settings: Preferences(), mic: FakeMic())
+            var requests = [String](), matches = [String]()
+            let result = await controller.finishAI(raw, pending: nil, applyDictionary: { text in
+                matches.append(text)
+                return self.vocabulary.apply(to: text)
+            }) { input in
+                XCTAssertTrue(matches.isEmpty)
+                requests.append(input)
+                guard let reply else { throw AppError.message("Unavailable") }
+                return reply
+            }
+            let selected = reply ?? "Send git hub to José."
+            XCTAssertEqual(requests, [raw])
+            XCTAssertEqual(matches, [selected])
+            XCTAssertEqual(result?.text, selected.replacingOccurrences(of: "git hub", with: "GitHub"))
+            XCTAssertEqual(result?.usedAI, reply != nil)
+        }
+    }
+
+    func testEmptyAndFillerOnlyFinalSkipCleanup() async {
+        let controller = Dictation(settings: Preferences(), mic: FakeMic())
+        for input in ["", " \t\n", "um, uh, erm..."] {
+            let result = await controller.finishAI(input, pending: nil, applyDictionary: { _ in
+                XCTFail("Unexpected dictionary pass"); return ""
+            }) { _ in XCTFail("Unexpected request"); return "" }
+            XCTAssertEqual(result?.text, "")
+            XCTAssertEqual(controller.phase, .idle)
+        }
+    }
+
+    func testProvisionalCleanupIsReusedOnlyOnMatchAndNeverRetriedOnFailure() async {
+        for draft in [raw, "Different draft"] {
+            for fail in [false, true] {
+                let controller = Dictation(settings: Preferences(), mic: FakeMic())
+                let early = CleanupStart { _ in
+                    if fail { throw AppError.message("Unavailable") }
+                    return "Provisional git hub."
+                }
+                early.append(draft)
+                early.start()
+                var requests = [String]()
+                let result = await controller.finishAI(raw, pending: early.matchingJob(for: raw),
+                                                       applyDictionary: vocabulary.apply) { input in
+                    requests.append(input)
+                    return "Confirmed git hub."
+                }
+                XCTAssertEqual(requests, draft == raw ? [] : [raw])
+                let expected = fail ? "Send GitHub to José." : "Provisional GitHub."
+                XCTAssertEqual(result?.text, draft == raw ? expected : "Confirmed GitHub.")
+            }
+        }
+    }
+
+    func testCancellationDiscardsBothLateSuccessAndFallbackBeforeMatching() async throws {
+        for fail in [false, true] {
+            let controller = Dictation(settings: Preferences(), mic: FakeMic())
+            let waiting = expectation(description: "Cleanup pending")
+            var resume: CheckedContinuation<Void, Never>?
+            let task = Task {
+                await controller.finishAI(raw, pending: nil, applyDictionary: { _ in
+                    XCTFail("Cancelled turn matched dictionary"); return ""
+                }) { _ in
+                    await withCheckedContinuation { resume = $0; waiting.fulfill() }
+                    if fail { throw CancellationError() }
+                    return "Late git hub."
+                }
+            }
+            await fulfillment(of: [waiting], timeout: 2)
+            task.cancel()
+            try XCTUnwrap(resume).resume()
+            let result = await task.value
+            XCTAssertNil(result)
+        }
+    }
+}
+
 @MainActor final class PipelineTests: XCTestCase {
     func testCancelDuringMatcherWaitCannotDeliverIntoNextTurn() async throws {
         let peer = try Peer()
