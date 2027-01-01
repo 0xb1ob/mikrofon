@@ -6,6 +6,7 @@ import XCTest
 @MainActor final class CustomWordsEditorTests: XCTestCase {
     private final class Model: ObservableObject {
         @Published var settings = Preferences() { didSet { writes += 1 } }
+        @Published var showing = true
         var writes = 0
     }
 
@@ -13,8 +14,10 @@ import XCTest
         @ObservedObject var model: Model
 
         var body: some View {
-            CustomWordsEditor(text: $model.settings.dictionary,
-                              rows: SettingsView.dictionaryRowCount(model.settings.dictionary))
+            if model.showing {
+                CustomWordsEditor(text: $model.settings.dictionary,
+                                  rows: SettingsView.dictionaryRowCount(model.settings.dictionary))
+            }
         }
     }
 
@@ -34,21 +37,26 @@ import XCTest
             window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: true)
             let host = NSHostingView(rootView: Pane(model: model))
             host.frame = frame
-            window.contentView = host
+            window.contentView?.addSubview(host)
             host.layoutSubtreeIfNeeded()
-            func find(_ view: NSView) -> NSTextView? {
-                if let editor = view as? NSTextView { return editor }
-                return view.subviews.lazy.compactMap(find).first
-            }
-            editor = try XCTUnwrap(find(host))
+            editor = try XCTUnwrap(Self.find(host))
             XCTAssertTrue(window.makeFirstResponder(editor))
             refresh()
         }
 
-        func refresh() {
+        static func find(_ view: NSView) -> NSTextView? {
+            if let editor = view as? NSTextView { return editor }
+            return view.subviews.lazy.compactMap(find).first
+        }
+
+        func settle() {
             window.contentView?.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
             XCTAssertFalse(window.isVisible)
+        }
+
+        func refresh() {
+            settle()
             XCTAssertTrue(window.firstResponder === editor)
         }
 
@@ -79,8 +87,14 @@ import XCTest
         f.check(f.initial + "12", writes: 2)
         XCTAssertEqual(editor.selectedRange(), NSRange(location: end + 2, length: 0))
         XCTAssertGreaterThan(editor.visibleRect.minY, 0)
+        let other = NSTextView()
+        f.window.contentView?.addSubview(other)
+        XCTAssertTrue(f.window.makeFirstResponder(other))
+        XCTAssertTrue(f.window.makeFirstResponder(editor))
         XCTAssertTrue(NSApp.sendAction(Selector(("undo:")), to: f.window, from: nil))
         f.check(f.initial + "1", writes: 3)
+        XCTAssertTrue(f.window.makeFirstResponder(other))
+        XCTAssertTrue(f.window.makeFirstResponder(editor))
         XCTAssertTrue(NSApp.sendAction(Selector(("redo:")), to: f.window, from: nil))
         f.check(f.initial + "12", writes: 4)
         editor.insertNewline(nil)
@@ -92,6 +106,7 @@ import XCTest
         let f = try Fixture()
         let editor = f.editor
         XCTAssertEqual(editor.accessibilityLabel(), "Custom words")
+        XCTAssertEqual(editor.accessibilityRole(), .textArea)
         XCTAssertFalse(editor.isRichText)
         XCTAssertFalse(editor.isAutomaticSpellingCorrectionEnabled)
         XCTAssertEqual(editor.font?.pointSize, 12.5)
@@ -103,6 +118,7 @@ import XCTest
         editor.selectAll(nil)
         XCTAssertTrue(editor.readSelection(from: board))
         f.check(paste, writes: 1)
+        XCTAssertEqual(editor.accessibilityValue(), paste)
         let style = editor.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
         XCTAssertEqual(style?.lineSpacing, 3)
         editor.undoManager?.undo()
@@ -136,5 +152,48 @@ import XCTest
             f.editor.insertText("か", replacementRange: selection)
             f.check(external ? "new" : "か" + f.initial, writes: external ? 2 : 1)
         }
+    }
+
+    func testUnmarkCommitsOnceWithoutAnotherInsertion() throws {
+        let f = try Fixture()
+        f.editor.setSelectedRange(NSRange(location: 0, length: 0))
+        f.editor.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0), replacementRange: selection)
+        f.refresh()
+        XCTAssertEqual(f.model.writes, 0)
+        f.editor.unmarkText()
+        f.check("かな" + f.initial, writes: 1)
+        XCTAssertTrue(f.window.makeFirstResponder(nil))
+        f.settle()
+        XCTAssertEqual(f.model.writes, 1)
+    }
+
+    func testLateCompositionCannotWriteIntoRemountedEditor() throws {
+        let f = try Fixture()
+        let host = try XCTUnwrap(f.window.contentView)
+        f.editor.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0), replacementRange: selection)
+        f.model.showing = false
+        f.settle()
+        XCTAssertNil(f.editor.window)
+        f.model.showing = true
+        f.settle()
+        let current = try XCTUnwrap(Fixture.find(host))
+        XCTAssertFalse(current === f.editor)
+        f.editor.unmarkText()
+        f.settle()
+        XCTAssertEqual(f.model.writes, 0)
+        XCTAssertTrue(f.model.settings.dictionary.utf8.elementsEqual(f.initial.utf8))
+        XCTAssertTrue(current.string.utf8.elementsEqual(f.initial.utf8))
+    }
+
+    func testLateUnmarkWhileHostIsDetachedRestoresReplacedSelection() throws {
+        let f = try Fixture()
+        let host = try XCTUnwrap(f.window.contentView)
+        f.editor.setSelectedRange(NSRange(location: 0, length: 4))
+        f.editor.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0), replacementRange: selection)
+        f.window.contentView = nil
+        f.editor.unmarkText()
+        f.window.contentView = host
+        XCTAssertTrue(f.window.makeFirstResponder(f.editor))
+        f.check(f.initial, writes: 0)
     }
 }

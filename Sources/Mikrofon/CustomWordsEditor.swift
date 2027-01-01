@@ -59,6 +59,12 @@ private struct LargeDictionaryEditor: NSViewRepresentable {
         context.coordinator.refresh(source)
     }
 
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        // Late text and undo notifications must not edit a reopened pane.
+        coordinator.editor?.delegate = nil
+        coordinator.editor = nil
+    }
+
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         weak var editor: NSTextView?
         var text: Binding<String>
@@ -78,6 +84,10 @@ private struct LargeDictionaryEditor: NSViewRepresentable {
 
         func refresh(_ source: NSString) {
             guard let editor, source != synced, !editor.hasMarkedText() else { return }
+            replaceText(in: editor, with: source)
+        }
+
+        private func replaceText(in editor: NSTextView, with source: NSString) {
             let selection = editor.selectedRange()
             synced = source
             editor.breakUndoCoalescing()
@@ -100,6 +110,9 @@ private struct LargeDictionaryEditor: NSViewRepresentable {
             var value = editor.string
             value.makeContiguousUTF8()
             guard value as NSString != synced else { return }
+            // The entire host can leave its window without being dismantled.
+            // Roll back any input that finishes while detached.
+            guard editor.window != nil else { return replaceText(in: editor, with: current) }
             synced = value as NSString
             text.wrappedValue = value
         }
