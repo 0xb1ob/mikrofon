@@ -8,37 +8,93 @@ final class Vocabulary {
     private let literals: [String: String]
     private let matcher: NSRegularExpression?
 
-    // Reuse the immutable matcher across setup, final cleanup and preview.
-    // Key by the snapshot's complete source, including local-only aliases.
-    private static let cache: NSCache<NSString, Vocabulary> = {
-        let cache = NSCache<NSString, Vocabulary>()
-        cache.countLimit = 2
-        return cache
-    }()
+    // A session needs only the first 100 provider hints. Start building its full
+    // local matcher in parallel with the connection and recording.
+    static func hints(_ source: String, prewarm: Bool = false) -> [String] {
+        Snapshot.lookup(source, prewarm: prewarm).keywords
+    }
+
+    // A short recording may finish before the worker. Suspend delivery in that
+    // case so the main actor can still cancel the turn or start another one.
+    @MainActor static func prepared(_ source: String) async -> Vocabulary {
+        let entry = Snapshot.lookup(source)
+        if let value = entry.ready { return value }
+        return await withCheckedContinuation { continuation in
+            Snapshot.queue.async { continuation.resume(returning: entry.compiled()) }
+        }
+    }
 
     static func compiled(_ source: String) -> Vocabulary {
-        let key = source as NSString
-        if let value = cache.object(forKey: key) { return value }
-        let value = Vocabulary(source)
-        cache.setObject(value, forKey: key)
-        return value
+        Snapshot.lookup(source).compiled()
+    }
+
+    private static func asciiEntry(_ row: Substring, includeSpoken: Bool) -> (String, String?) {
+        // After splitting lines, only space and tab remain in whitespacesAndNewlines.
+        func trimmed(_ slice: ArraySlice<UInt8>) -> String {
+            var bytes = slice
+            let space = UInt8(ascii: " "), tab = UInt8(ascii: "\t")
+            while bytes.first == space || bytes.first == tab { bytes = bytes.dropFirst() }
+            while bytes.last == space || bytes.last == tab { bytes = bytes.dropLast() }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
+        let bytes = Array(row.utf8)
+        var spoken: String?
+        var start = 0
+        // As with components(separatedBy:), only the first and last fields matter.
+        for i in bytes.indices.dropFirst() where bytes[i] == UInt8(ascii: ">") && bytes[i - 1] == UInt8(ascii: "-") {
+            if includeSpoken && start == 0 { spoken = trimmed(bytes[..<(i - 1)]) }
+            start = i + 1
+        }
+        return (trimmed(bytes[start...]), spoken)
+    }
+
+    private static func eligible(_ word: String, ascii: Bool) -> Bool {
+        if ascii {
+            return word.utf8.count <= 100 && !word.utf8.contains { $0 == UInt8(ascii: "<") || $0 == UInt8(ascii: ">") }
+        }
+        return !word.contains("<") && !word.contains(">") && word.count <= 100
+    }
+
+    private static func parse(_ source: String, local: ((String, String?) -> Void)? = nil) -> [String] {
+        var words = [String]()
+        var seen = Set<String>()
+        // String.split materializes every row, even when only the prefix is needed.
+        var remaining = source[...]
+        while !remaining.isEmpty {
+            // LF, VT, FF and CR are the ASCII newlines. On any non-ASCII byte
+            // let Swift find the boundary for the entire row. dropFirst consumes CRLF together.
+            let bytes = remaining.utf8
+            let stop = bytes.firstIndex { $0 >= 0x80 || (0x0A...0x0D).contains($0) } ?? bytes.endIndex
+            let ascii = stop == bytes.endIndex || bytes[stop] < 0x80
+            let end = ascii ? stop : remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
+            let row = remaining[..<end]
+            remaining = remaining[end...].dropFirst()
+            guard !row.isEmpty else { continue }
+            let word: String
+            var spoken: String?
+            if ascii {
+                (word, spoken) = asciiEntry(row, includeSpoken: local != nil)
+            } else {
+                let pair = String(row).replacingOccurrences(of: "→", with: "->").components(separatedBy: "->")
+                word = pair.last?.trimmed ?? ""
+                if local != nil && pair.count > 1 { spoken = pair.first?.trimmed }
+            }
+            guard !word.isEmpty else { continue }
+            if words.count < 100, eligible(word, ascii: ascii), seen.insert(word).inserted { words.append(word) }
+            if local == nil && words.count == 100 { break }
+            local?(word, spoken)
+        }
+        return words
     }
 
     init(_ source: String) {
-        var words = [String]()
-        var seen = Set<String>()
         var entries = [String: String]()
-        for row in source.split(whereSeparator: \.isNewline) {
-            let pair = String(row).replacingOccurrences(of: "→", with: "->").components(separatedBy: "->")
-            guard let word = pair.last?.trimmed, !word.isEmpty else { continue }
-            if words.count < 100, !word.contains("<"), !word.contains(">"), word.count <= 100,
-               seen.insert(word).inserted { words.append(word) }
-            if entries[word.lowercased()] == nil { entries[word.lowercased()] = word }
-            if pair.count > 1, let spoken = pair.first?.trimmed, !spoken.isEmpty {
-                entries[spoken.lowercased()] = word
-            }
+        keywords = Self.parse(source) { word, spoken in
+            let key = word.lowercased()
+            if entries[key] == nil { entries[key] = word }
+            if let spoken, !spoken.isEmpty { entries[spoken.lowercased()] = word }
         }
-        keywords = words
         literals = entries
         let alternatives = entries.keys.sorted { $0.count > $1.count }
             .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
@@ -58,6 +114,87 @@ final class Vocabulary {
             if let replacement = literals[key] { output.replaceCharacters(in: match.range, with: replacement) }
         }
         return String(output)
+    }
+}
+
+private extension Vocabulary {
+    // Cache state, hints and matcher construction each have a separate lock.
+    // No lookup or hint request waits for an in-progress regex build.
+    final class Snapshot: @unchecked Sendable {
+        // Exact source identity matters even when the provider hints are unchanged.
+        // Keep the two most recent snapshots, including any in-flight compilation.
+        private static let cacheLock = NSLock()
+        private static var recent = [Snapshot]()
+        private static var pending: Snapshot?
+        static let queue = DispatchQueue(label: "Mikrofon.vocabulary", qos: .userInitiated)
+        private static let worker: DispatchSourceUserDataAdd = {
+            // Dispatch coalesces signals during a build. Only the latest request waits.
+            let source = DispatchSource.makeUserDataAddSource(queue: queue)
+            source.setEventHandler {
+                let next = cacheLock.withLock {
+                    defer { pending = nil }
+                    return pending
+                }
+                _ = next?.compiled()
+            }
+            source.activate()
+            return source
+        }()
+
+        static func lookup(_ source: String, prewarm: Bool = false) -> Snapshot {
+            let key = source as NSString
+            return cacheLock.withLock {
+                let entry: Snapshot
+                if let index = recent.firstIndex(where: { $0.key.isEqual(key) }) {
+                    entry = recent[index]
+                    if index != 0 { recent.swapAt(0, index) }
+                } else {
+                    entry = Snapshot(key)
+                    recent.insert(entry, at: 0)
+                    if recent.count > 2 { recent.removeLast() }
+                }
+                if prewarm && !entry.scheduled {
+                    pending?.scheduled = false
+                    pending = entry
+                    entry.scheduled = true
+                    worker.add(data: 1)
+                }
+                return entry
+            }
+        }
+
+        private let key: NSString
+        private var scheduled = false // guarded by cacheLock
+        private let hintsLock = NSLock()
+        private var words: [String]?
+        private let buildLock = NSLock()
+        private var value: Vocabulary?
+
+        private init(_ key: NSString) { self.key = key }
+
+        var keywords: [String] {
+            hintsLock.withLock {
+                if let words { return words }
+                let result = Vocabulary.parse(key as String)
+                words = result
+                return result
+            }
+        }
+
+        var ready: Vocabulary? {
+            guard buildLock.try() else { return nil }
+            defer { buildLock.unlock() }
+            return value
+        }
+
+        func compiled() -> Vocabulary {
+            buildLock.withLock {
+                if let value { return value }
+                let result = Vocabulary(key as String)
+                value = result
+                return result
+            }
+        }
     }
 }
 
@@ -113,7 +250,10 @@ enum TextProcessing {
     }
 
     static func finish(_ original: String, settings: Preferences) -> String {
-        let text = settings.cleanup != .off ? clean(original) : original.trimmed
-        return Vocabulary.compiled(settings.dictionary).apply(to: text)
+        finish(original, cleanup: settings.cleanup, vocabulary: Vocabulary.compiled(settings.dictionary))
+    }
+
+    static func finish(_ original: String, cleanup: CleanupMode, vocabulary: Vocabulary) -> String {
+        vocabulary.apply(to: cleanup != .off ? clean(original) : original.trimmed)
     }
 }

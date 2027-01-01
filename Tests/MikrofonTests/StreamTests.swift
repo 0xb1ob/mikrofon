@@ -370,6 +370,63 @@ private final class FakeMic: AudioInput {
 }
 
 @MainActor final class PipelineTests: XCTestCase {
+    func testCancelDuringMatcherWaitCannotDeliverIntoNextTurn() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        var prefs = Preferences()
+        prefs.connection = try await peer.run().connection
+        prefs.useClipdeck = true
+        let prefix = (1...100).map { "term\($0)" }.joined(separator: "\n")
+        prefs.dictionary = prefix + "\nalias → Recording"
+        peer.handler = { conn, event, attempt in
+            switch event["type"] as? String {
+            case "session.update": Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.commit":
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": "item"])
+                Peer.send(conn, ["type": "conversation.item.input_audio_transcription.completed",
+                                 "item_id": "item", "transcript": "turn \(attempt) alias"])
+            default: break
+            }
+        }
+        let mic = FakeMic()
+        let waiting = expectation(description: "First final awaits its matcher")
+        let inserted = expectation(description: "Replacement turn inserted")
+        var resume: CheckedContinuation<Void, Never>?
+        var sent = [String](), pinned = [String]()
+        let controller = Dictation(settings: prefs, mic: mic, prepareVocabulary: { source in
+            if resume == nil {
+                await withCheckedContinuation { resume = $0; waiting.fulfill() }
+                XCTAssertTrue(Task.isCancelled)
+            }
+            return await Vocabulary.prepared(source)
+        }, pin: { pinned.append($0.text); return .saved }, captureFocus: { Task { nil } },
+            sendOutput: { text, _ in sent.append(text); return .inserted })
+        defer { controller.suspend() }
+        controller.onPhase = { if $0 == .inserted { inserted.fulfill() } }
+        let audio = Data(repeating: 7, count: 5760)
+        controller.toggle()
+        mic.sample?(audio, 0.08)
+        controller.stop()
+        await fulfillment(of: [waiting], timeout: 3)
+        let cancelled = try XCTUnwrap(controller.delivery)
+        controller.cancel()
+        controller.toggle()
+        try XCTUnwrap(resume).resume()
+        await cancelled.value
+        XCTAssertEqual(controller.phase, .recording)
+        XCTAssertTrue(sent.isEmpty && pinned.isEmpty)
+
+        // Evict the recording snapshot with previews that have identical provider hints.
+        _ = await Vocabulary.prepared(prefix + "\nalias → Preview1")
+        _ = await Vocabulary.prepared(prefix + "\nalias → Preview2")
+        mic.sample?(audio, 0.08)
+        controller.stop()
+        await fulfillment(of: [inserted], timeout: 3)
+        await controller.delivery?.value
+        XCTAssertEqual(sent, ["turn 2 Recording"])
+        XCTAssertEqual(pinned, sent)
+    }
+
     func testDictationFromInputToDelivery() async throws {
         let peer = try Peer()
         defer { peer.stop() }
