@@ -24,6 +24,7 @@ struct BrandMark: View {
 
 struct SettingsView: View {
     @ObservedObject var app: Dictation
+    @StateObject private var preview = CleanupPreview()
     @Environment(\.colorScheme) private var scheme
 
     // Use the running app's own release metadata.
@@ -191,11 +192,15 @@ struct SettingsView: View {
                 Text("What changes").fontWeight(.semibold)
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "quote.opening").foregroundStyle(.secondary)
-                    Text("Um, can you, uh, check the logs?").foregroundStyle(.secondary)
+                    Text(CleanupPreview.sample).foregroundStyle(.secondary)
                 }
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "arrow.turn.down.right").foregroundStyle(Color.coral)
-                    Text(TextProcessing.finish("Um, can you, uh, check the logs?", settings: app.settings))
+                    Text(preview.text(for: app.settings) ?? "Updating…")
+                        .onChange(of: app.settings.dictionary as NSString, initial: true) { _, source in
+                            preview.request(source)
+                        }
+                        .onDisappear { preview.cancel() }
                 }
                 Divider()
                 Hint("Choose AI to fix grammar, interpret corrections and format longer messages using your instructions. It adds a network request.")
@@ -223,6 +228,64 @@ struct SettingsView: View {
                 .accessibilityLabel("Custom words")
             Hint("One spelling per line. Use “git hub → GitHub” for a fixed replacement. The first 100 eligible spellings guide recognition. All replacements run locally.")
         }
+    }
+}
+
+@MainActor
+final class CleanupPreview: ObservableObject {
+    nonisolated static let sample = "Um, can you, uh, check the logs?"
+
+    struct Example {
+        let off: String
+        let instant: String
+
+        init(_ source: String) {
+            // Both modes use the same full matcher, including local-only aliases.
+            let vocabulary = Vocabulary.compiled(source)
+            off = vocabulary.apply(to: sample)
+            instant = vocabulary.apply(to: TextProcessing.clean(sample))
+        }
+    }
+
+    // Compare exact sources like the vocabulary cache, even for canonically
+    // equivalent spellings. Keep the previous example hidden during an edit.
+    @Published private var result: (source: NSString, example: Example)?
+    private var requested: NSString?
+    private(set) var worker: Task<Void, Never>?
+    private let render: @Sendable (String) -> Example
+
+    init(render: @escaping @Sendable (String) -> Example = { Example($0) }) {
+        self.render = render
+    }
+
+    func text(for settings: Preferences) -> String? {
+        guard let result, result.source == settings.dictionary as NSString else { return nil }
+        switch settings.cleanup {
+        case .off: return result.example.off
+        case .instant: return result.example.instant
+        case .ai: return nil
+        }
+    }
+
+    func request(_ source: NSString) {
+        requested = source
+        guard worker == nil, result?.source != source else { return }
+        // Compilation can't be interrupted. Keep only the latest request while
+        // running, and never wait for a prewarming matcher on the main actor.
+        worker = Task { [render] in
+            while let current = requested, result?.source != current {
+                let dictionary = current as String
+                let example = await Task.detached(priority: .userInitiated) {
+                    render(dictionary)
+                }.value
+                if requested == current { result = (current, example) }
+            }
+            worker = nil
+        }
+    }
+
+    func cancel() {
+        requested = nil
     }
 }
 
