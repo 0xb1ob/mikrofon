@@ -268,6 +268,150 @@ private final class Peer {
         }
     }
 
+    func testWarmTurnsKeepLocalEditsAndReconnectForTransmittedHints() async throws {
+        let peer = try Peer()
+        var prefs = Preferences()
+        prefs.connection = try await peer.run().connection
+        // A full second reaches the packet policy even when reusing a ready socket.
+        var packetOptions: SessionOptions?
+        let stream = Transcriber(pipelineAudio: { packetOptions = $0; return false })
+        let input = Data((0..<DictationPCM.bytesPerSecond).map { UInt8($0 % 251) })
+        let final = finalType
+        var packets = Data()
+        var updates = [NSDictionary]()
+        var commits = 0
+        var expectedUpdates = [NSDictionary]()
+        var turns = 0
+        defer {
+            stream.cancel()
+            peer.stop()
+            XCTAssertEqual(updates.count, expectedUpdates.count)
+            for (sent, expected) in zip(updates, expectedUpdates) { XCTAssertEqual(sent, expected) }
+            XCTAssertEqual(commits, turns)
+        }
+        peer.handler = { conn, event, attempt in
+            switch event["type"] as? String {
+            case "session.update":
+                updates.append(event as NSDictionary)
+                XCTAssertEqual(attempt, updates.count)
+                Peer.send(conn, ["type": "session.updated"])
+            case "input_audio_buffer.append":
+                packets.append(Data(base64Encoded: event["audio"] as! String)!)
+            case "input_audio_buffer.commit":
+                XCTAssertEqual(packets, input)
+                packets.removeAll()
+                commits += 1
+                let id = String(commits)
+                Peer.send(conn, ["type": "input_audio_buffer.committed", "item_id": id])
+                Peer.send(conn, ["type": final, "item_id": id, "transcript": "um, check alias"])
+            default: XCTFail("Unexpected message")
+            }
+        }
+
+        func turn(_ output: String, prepare: Bool, reconnect: Bool) async throws {
+            let options = try SessionOptions(prefs, key: "")
+            let json = try OpenAI.sessionUpdate(options)
+            let update = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? NSDictionary)
+            if reconnect { expectedUpdates.append(update) }
+            else { XCTAssertEqual(update, expectedUpdates.last) }
+            if prepare && reconnect {
+                let ready = expectation(description: "New settings prepared before begin")
+                stream.onReady = { ready.fulfill() }
+                stream.prepare(options)
+                await fulfillment(of: [ready], timeout: 3)
+                stream.onReady = nil
+            } else if prepare { stream.prepare(options) }
+            packetOptions = nil
+            let done = expectation(description: output)
+            var raw: String?
+            stream.begin(options) { result in
+                raw = try? result.get()
+                done.fulfill()
+            }
+            stream.append(input)
+            stream.finish()
+            stream.finish()
+            await fulfillment(of: [done], timeout: 3)
+            turns += 1
+            XCTAssertEqual(packetOptions, options)
+            let vocabulary = await Vocabulary.prepared(prefs.dictionary)
+            let text = TextProcessing.finish(try XCTUnwrap(raw), cleanup: prefs.cleanup,
+                                             vocabulary: try XCTUnwrap(vocabulary))
+            XCTAssertEqual(text, output)
+        }
+
+        prefs.connection.model = "gpt-realtime-whisper"
+        prefs.dictionary = "alias -> One"
+        try await turn("Check One", prepare: true, reconnect: true)
+        prefs.dictionary = "alias -> Two"
+        try await turn("Check Two", prepare: true, reconnect: false)
+        prefs.connection.context = "Updated context"
+        try await turn("Check Two", prepare: false, reconnect: false)
+        prefs.cleanup = .off
+        try await turn("um, check Two", prepare: true, reconnect: false)
+        prefs.connection.model = "gpt-4o-transcribe"
+        try await turn("um, check Two", prepare: false, reconnect: true)
+        prefs.dictionary = "alias -> Three"
+        try await turn("um, check Three", prepare: false, reconnect: false)
+        prefs.cleanup = .instant
+        try await turn("Check Three", prepare: true, reconnect: true)
+
+        prefs.connection.model = Transport.realtime.defaultModel
+        let prefix = (1..<100_000).map { "alias\($0) -> Term\($0 % 100)" }.joined(separator: "\n")
+        prefs.dictionary = prefix + "\nalias -> Four"
+        try await turn("Check Four", prepare: true, reconnect: true)
+        prefs.dictionary = prefix + "\nalias -> Five"
+        try await turn("Check Five", prepare: false, reconnect: false)
+        prefs.dictionary = "alias -> Six"
+        try await turn("Check Six", prepare: true, reconnect: true)
+        prefs.dictionary = "alias -> Seven"
+        try await turn("Check Seven", prepare: false, reconnect: true)
+    }
+
+    func testLocalEditsKeepPendingHandshakeUntilCancellation() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        var prefs = Preferences()
+        prefs.connection = try await peer.run().connection
+        prefs.connection.model = "gpt-realtime-whisper"
+        let stream = Transcriber()
+        defer { stream.cancel() }
+        let pending = expectation(description: "Waiting for acknowledgement")
+        let committed = expectation(description: "Stopped turn committed once")
+        let fresh = expectation(description: "New socket after cancellation")
+        var first: NWConnection?
+        peer.handler = { conn, event, attempt in
+            switch event["type"] as? String {
+            case "session.update" where attempt == 1:
+                first = conn
+                pending.fulfill()
+            case "session.update":
+                XCTAssertEqual(attempt, 2)
+                fresh.fulfill()
+            case "input_audio_buffer.append": XCTAssertEqual(attempt, 1)
+            case "input_audio_buffer.commit":
+                XCTAssertEqual(attempt, 1)
+                committed.fulfill()
+            default: XCTFail("Unexpected message")
+            }
+        }
+        stream.prepare(try SessionOptions(prefs, key: ""))
+        await fulfillment(of: [pending], timeout: 3)
+        prefs.dictionary = "alias -> Edited"
+        stream.prepare(try SessionOptions(prefs, key: ""))
+        prefs.connection.context = "Another local edit"
+        let options = try SessionOptions(prefs, key: "")
+        stream.begin(options) { _ in XCTFail("Cancelled turn delivered") }
+        stream.append(Data(repeating: 42, count: 5760))
+        stream.finish()
+        // Make the handshake take longer than the entire recording without sleeping.
+        Peer.send(try XCTUnwrap(first), ["type": "session.updated"])
+        await fulfillment(of: [committed], timeout: 3)
+        stream.cancel()
+        stream.prepare(options)
+        await fulfillment(of: [fresh], timeout: 3)
+    }
+
     func testPartialBeforeKeyUpAndPrewarm() async throws {
         let peer = try Peer()
         defer { peer.stop() }
@@ -312,6 +456,19 @@ private final class Peer {
         await fulfillment(of: [done], timeout: 3)
     }
 
+    private func warmThenEditDictionary(_ stream: Transcriber, connection: Connection) async throws -> SessionOptions {
+        var prefs = Preferences()
+        prefs.connection = connection
+        prefs.connection.model = "gpt-4o-transcribe"
+        let ready = expectation(description: "Ready before local edit")
+        stream.onReady = { ready.fulfill() }
+        stream.prepare(try SessionOptions(prefs, key: ""))
+        await fulfillment(of: [ready], timeout: 3)
+        stream.onReady = nil
+        prefs.dictionary = "alias -> Updated"
+        return try SessionOptions(prefs, key: "")
+    }
+
     func testReconnectBeforeCommitReplaysBacklogAndFlushesTail() async throws {
         let peer = try Peer()
         defer { peer.stop() }
@@ -319,12 +476,13 @@ private final class Peer {
         let count = 2 * DictationPCM.bytesPerSecond + DictationPCM.captureBytes
         let full = Data((0..<count).map { UInt8($0 % 251) })
         var replay = Data()
+        let dropped = expectation(description: "Original warm socket dropped during append")
         let final = finalType
         peer.handler = { conn, event, attempt in
             switch event["type"] as? String {
             case "session.update": Peer.send(conn, ["type": "session.updated"])
             case "input_audio_buffer.append":
-                if attempt == 1 { conn.forceCancel(); return }
+                if attempt == 1 { dropped.fulfill(); conn.forceCancel(); return }
                 XCTAssertEqual(attempt, 2)
                 if replay.isEmpty {
                     Peer.send(conn, ["type": "conversation.item.input_audio_transcription.delta", "delta": "recovered"])
@@ -340,17 +498,18 @@ private final class Peer {
         }
         let stream = Transcriber(pipelineAudio: { _ in true })
         defer { stream.cancel() }
+        let edited = try await warmThenEditDictionary(stream, connection: options.connection)
         let done = expectation(description: "One complete turn after connection loss")
         stream.onReady = { [weak stream] in
             stream?.onReady = nil
             stream?.append(full)
         }
         stream.onPartial = { [weak stream] _ in stream?.finish() }
-        stream.begin(options) { result in
+        stream.begin(edited) { result in
             XCTAssertEqual(try? result.get(), "recovered")
             done.fulfill()
         }
-        await fulfillment(of: [done], timeout: 4)
+        await fulfillment(of: [dropped, done], timeout: 4, enforceOrder: true)
     }
 
     func testReplayAfterStopKeepsOriginalDeadline() async throws {
@@ -440,7 +599,8 @@ private final class Peer {
         }
         let stream = Transcriber()
         defer { stream.cancel() }
-        stream.begin(options) { result in
+        let edited = try await warmThenEditDictionary(stream, connection: options.connection)
+        stream.begin(edited) { result in
             if case .success = result { XCTFail("Expected a connection error") }
             done.fulfill()
         }
