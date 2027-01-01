@@ -126,7 +126,7 @@ final class VocabularyTests: XCTestCase {
         let lengths = try XCTUnwrap(index([]))
         let mixed = ["café", "東京", "<ño>", "à", "ö", "ø", "ÿ", "一", "\u{9fff}"]
         XCTAssertEqual(index(mixed), lengths)
-        for key in ["ß foo", "ſ foo", "ﬀ foo", "cafe\u{301}", "‘foo’", "foo—bar", String(repeating: "a", count: 129)] {
+        for key in ["ß foo", "ſ foo", "ﬀ foo", "cafe\u{301}", "‘foo’", "foo—bar", String(repeating: "a", count: 513)] {
             XCTAssertNil(index(mixed + [key]), key)
         }
         XCTAssertNil(Vocabulary.indexLengths((1000..<1300).map { "東京\($0)" }))

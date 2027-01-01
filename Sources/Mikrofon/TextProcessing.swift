@@ -143,14 +143,36 @@ final class Vocabulary {
         let excluded: Set<Unicode.Scalar>
     }
 
+    private static let shortLimit = 128
+    private static let keysPerProbe = 64
+
     static func indexLengths(_ keys: [String]) -> IndexedLengths? {
-        guard keys.count >= 256 else { return nil }
+        guard keys.count >= 256, let index = buildIndex(keys) else { return nil }
+        // Only newly eligible dictionaries need this tighter bound. Repeated
+        // input can try every length at each boundary, even for other initials.
+        // Allow one wide probe per initial and 128 bytes total for the rest.
+        if keys[0].utf8.count > shortLimit {
+            // ICU can win on dense hits near the front of the alternation.
+            // Require at least 64 keys as long as the second candidate.
+            let earlyLength = keys[keysPerProbe - 1].count
+            for bucket in index.byInitial {
+                let rest = bucket.dropFirst()
+                guard (rest.first ?? 0) <= earlyLength, rest.reduce(0, +) <= shortLimit else { return nil }
+            }
+        }
+        return index
+    }
+
+    private static func buildIndex(_ keys: [String]) -> IndexedLengths? {
+        // At the 256-key threshold at most four 128-byte probes were possible.
+        let phraseBudget = 4 * shortLimit
         var lengths = [[Int]](repeating: [], count: 128)
         var excluded = Set<Unicode.Scalar>()
         var skipped = 0
         for key in keys {
             let bytes = key.utf8
-            guard bytes.count <= 128, let first = bytes.first else { return nil }
+            guard bytes.count <= phraseBudget, let first = bytes.first,
+                  bytes.count <= shortLimit || bytes.allSatisfy({ $0 < 128 }) else { return nil }
             if !bytes.allSatisfy({ $0 < 128 }) {
                 // Bound extra setup for dictionaries made up of Unicode keys.
                 guard skipped < 64, let required = key.unicodeScalars.first(where: isRequiredLetter) else { return nil }
@@ -162,7 +184,7 @@ final class Vocabulary {
             if lengths[index].last == bytes.count { continue }
             // A hash lookup costs more than a failed literal comparison. Keep
             // ICU when many different lengths share an initial (e.g. !, !!, …).
-            guard lengths[index].count < keys.count / 64 else { return nil }
+            guard lengths[index].count < keys.count / keysPerProbe else { return nil }
             lengths[index].append(bytes.count)
         }
         return IndexedLengths(byInitial: lengths, excluded: excluded)
