@@ -57,16 +57,45 @@ final class VocabularyTests: XCTestCase {
         XCTAssertEqual(mixed.apply(to: "‘GIT—HUB’"), "‘joined’")
     }
 
-    func testSmartPunctuationMatchesICUAcrossBoundariesAndLiteralSymbols() {
+    func testIndexedRunsMatchICUAcrossBoundariesAndLiteralSymbols() {
         let source = "a -> b\nb -> c\na b -> d\n+ -> plus\n++ -> double\n[a] → Bracket\nN.o -> Dot"
         let vocabulary = Vocabulary(tools + "\n" + source)
         let reference = Vocabulary(source) // Small enough to always use ICU.
-        for mark in ["‘", "’", "“", "”", "–", "—"] {
+        let marks = "‘’“”–—…«»•©®™€£¥°✨🚀👍🙂😊😂".map(String.init)
+        for mark in marks + (0xC0...0xFF).map({ String(UnicodeScalar($0)!) }) {
             let input = (0..<128).map { byte in
                 let neighbor = String(UnicodeScalar(byte)!)
                 return "\(neighbor)A\(mark)a B\(neighbor) \(mark)++\(mark)[A]\(mark)n.O\(mark)"
             }.joined(separator: mark)
             XCTAssertTrue(vocabulary.apply(to: input).utf8.elementsEqual(reference.apply(to: input).utf8), mark)
+        }
+    }
+
+    func testLettersBlockTouchingMatchesButSymbolsSeparateThem() {
+        let vocabulary = Vocabulary(tools + #"""
+
+        foo -> Bar
+        Bar -> recursive
+        foo! -> After
+        !foo -> Before
+        foo bar -> Pair
+        f -> Wrong
+        r -> Wrong
+        jos -> Wrong
+        [x] -> $1\path
+        """#)
+        let input = "Éfoo fooñ foo!ü Ü!FOO José für foo barÉ 🚀FOO BAR©foo!…!Foo\r\n😊[X]🚀üFOO©Foo"
+        let expected = "Éfoo fooñ Bar!ü Ü!Bar José für Bar barÉ 🚀Pair©After…Before\r\n😊$1\\path🚀üFOO©Bar"
+        XCTAssertTrue(vocabulary.apply(to: input).utf8.elementsEqual(expected.utf8))
+    }
+
+    func testSkippedKeysAndComplexScalarsKeepICUMatches() {
+        let source = "foo -> Bar\ncoffee -> Café\ncafé -> Espresso\nfoo🚀é -> Joined\nß ü -> Fold\nss -> Short"
+        let vocabulary = Vocabulary(tools + "\n" + source)
+        let reference = Vocabulary(source)
+        for input in ["foo🚀É", "CAFÉ coffee", "SS Ü", "©foo🚀Cafe\u{301} café", "SS Ü fooß ſ K ﬀ",
+                      "foo👍🏽foo 🚀\u{FE0F}foo", "foo\u{301} Éfoo\u{200D}🚀foo", "foo©foo für"] {
+            XCTAssertTrue(vocabulary.apply(to: input).utf8.elementsEqual(reference.apply(to: input).utf8), input)
         }
     }
 
@@ -92,7 +121,7 @@ final class VocabularyTests: XCTestCase {
     func testMixedIndexSkipsOnlyKeysThatCannotMatchIndexedText() throws {
         let plain = (1000..<1300).map { "alias \($0)" }
         func index(_ extra: [String]) -> [[Int]]? {
-            Vocabulary.indexLengths((plain + extra).sorted { $0.count > $1.count })
+            Vocabulary.indexLengths((plain + extra).sorted { $0.count > $1.count })?.byInitial
         }
         let lengths = try XCTUnwrap(index([]))
         let mixed = ["café", "東京", "<ño>", "à", "ö", "ø", "ÿ", "一", "\u{9fff}"]
