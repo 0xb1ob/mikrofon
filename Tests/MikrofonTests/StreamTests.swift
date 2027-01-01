@@ -335,7 +335,9 @@ private final class Peer {
             turns += 1
             XCTAssertEqual(packetOptions, options)
             let vocabulary = await Vocabulary.prepared(prefs.dictionary)
-            XCTAssertEqual(TextProcessing.finish(try XCTUnwrap(raw), cleanup: prefs.cleanup, vocabulary: vocabulary), output)
+            let text = TextProcessing.finish(try XCTUnwrap(raw), cleanup: prefs.cleanup,
+                                             vocabulary: try XCTUnwrap(vocabulary))
+            XCTAssertEqual(text, output)
         }
 
         prefs.connection.model = "gpt-realtime-whisper"
