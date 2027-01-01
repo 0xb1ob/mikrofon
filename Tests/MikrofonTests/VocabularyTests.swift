@@ -26,7 +26,7 @@ final class VocabularyTests: XCTestCase {
     func testLargeDictionaryMatchesICUAcrossASCIIBoundaries() {
         let source = tools + "\na -> b\nb -> c\na b -> d\n+ -> plus\n++ -> double\n[a] → Bracket\nN.o -> Dot"
         let vocabulary = Vocabulary(source)
-        // An unused Unicode key forces the original ICU path for the same inputs.
+        // This emoji is outside the indexed ranges and forces the ICU path.
         let reference = Vocabulary(source + "\n🪐")
         for term in ["A", "a B", "++", "[A]", "n.O", "TOOLKIT 18", "toolkit293"] {
             let input = (0..<128).map { byte in
@@ -87,5 +87,52 @@ final class VocabularyTests: XCTestCase {
         let long = String(repeating: "a", count: 129)
         XCTAssertEqual(Vocabulary(tools + "\n\(long) -> long").apply(to: long.uppercased()), "long")
         XCTAssertEqual(Vocabulary(tools + "\nCAFÉ -> Coffee").apply(to: "café"), "Coffee")
+    }
+
+    func testMixedIndexSkipsOnlyKeysThatCannotMatchIndexedText() throws {
+        let plain = (1000..<1300).map { "alias \($0)" }
+        func index(_ extra: [String]) -> [[Int]]? {
+            Vocabulary.indexLengths((plain + extra).sorted { $0.count > $1.count })
+        }
+        let lengths = try XCTUnwrap(index([]))
+        let mixed = ["café", "東京", "<ño>", "à", "ö", "ø", "ÿ", "一", "\u{9fff}"]
+        XCTAssertEqual(index(mixed), lengths)
+        for key in ["ß foo", "ſ foo", "ﬀ foo", "cafe\u{301}", "‘foo’", "foo—bar", String(repeating: "a", count: 129)] {
+            XCTAssertNil(index(mixed + [key]), key)
+        }
+        XCTAssertNil(Vocabulary.indexLengths((1000..<1300).map { "東京\($0)" }))
+    }
+
+    func testMixedKeysPreserveLocalReplacementsAndUnicodeFallback() {
+        let source = #"""
+        coffee -> Tea
+        coffee shop -> Café
+        café -> Espresso
+        train -> 東京
+        東京 -> Japan
+        [local] -> <café>
+        .+ -> $1\path
+        """#
+        let vocabulary = Vocabulary(tools + "\n" + source)
+        let reference = Vocabulary(source) // Small enough to always use ICU.
+        XCTAssertEqual(vocabulary.apply(to: "COFFEE shop, train, [LOCAL]"), "Café, 東京, <café>")
+        XCTAssertEqual(vocabulary.apply(to: "“CAFÉ”—東京"), "“Espresso”—Japan")
+        for separator in [" ", "‘", "’", "“", "”", "–", "—"] {
+            let input = ["Coffee SHOP", "coffee shop9", "TRAIN", "[Local]", ".+", "_coffee", "coffee2"]
+                .joined(separator: separator)
+            for suffix in ["", " Café", " cafe\u{301}", " 東京", "\u{301} train", " 漢coffee"] {
+                let text = input + suffix
+                XCTAssertTrue(vocabulary.apply(to: text).utf8.elementsEqual(reference.apply(to: text).utf8), text)
+            }
+        }
+    }
+
+    func testMixedKeysMatchICUForOverlappingUnicodeLiterals() {
+        for (key, input) in [("ß foo", "SS FOO"), ("ſ foo", "S FOO"), ("ﬀ foo", "FF FOO"),
+                             ("K foo", "K FOO"), ("‘foo’", "‘FOO’"), ("foo—bar", "FOO—BAR")] {
+            let source = "coffee -> Café\nss -> short\ns -> short\nff -> short\nk -> short\nfoo -> inner\n\(key) -> outer"
+            let vocabulary = Vocabulary(tools + "\n" + source)
+            XCTAssertEqual(vocabulary.apply(to: input), Vocabulary(source).apply(to: input), key)
+        }
     }
 }
