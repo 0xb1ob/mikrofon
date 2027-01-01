@@ -7,6 +7,7 @@ final class Vocabulary {
     let keywords: [String]
     private let literals: [String: String]
     private let matcher: NSRegularExpression?
+    private let asciiLengths: [[Int]]?
 
     // A session needs only the first 100 provider hints. Start building its full
     // local matcher in parallel with the connection and recording.
@@ -96,8 +97,22 @@ final class Vocabulary {
             if let spoken, !spoken.isEmpty { entries[spoken.lowercased()] = word }
         }
         literals = entries
-        let alternatives = entries.keys.sorted { $0.count > $1.count }
-            .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+        // Each byte here is one Character and a literal in the ICU alternation.
+        // Hyphens (Wi-Fi, USB-C) are outside character classes.
+        let plainKeys = entries.keys.allSatisfy { key in
+            !key.isEmpty && key.utf8.allSatisfy { byte in
+                (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) ||
+                    (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) ||
+                    byte == UInt8(ascii: " ") || byte == UInt8(ascii: "-")
+            }
+        }
+        let keys = plainKeys
+            ? entries.keys.sorted { $0.utf8.count > $1.utf8.count }
+            : entries.keys.sorted { $0.count > $1.count }
+        asciiLengths = Self.indexLengths(keys)
+        let alternatives = plainKeys
+            ? keys.joined(separator: "|")
+            : keys.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
         matcher = alternatives.isEmpty ? nil : try? NSRegularExpression(
             pattern: #"(?<![\p{L}\p{N}\p{M}_])(?:"# + alternatives + #")(?![\p{L}\p{N}\p{M}_])"#,
             options: .caseInsensitive)
@@ -105,6 +120,9 @@ final class Vocabulary {
 
     func apply(to text: String) -> String {
         guard let matcher else { return text }
+        if let asciiLengths, text.utf8.allSatisfy({ $0 < 128 }) {
+            return applyASCII(to: text, lengths: asciiLengths)
+        }
         let input = text as NSString
         let matches = matcher.matches(in: text, range: NSRange(location: 0, length: input.length))
         guard !matches.isEmpty else { return text }
@@ -114,6 +132,58 @@ final class Vocabulary {
             if let replacement = literals[key] { output.replaceCharacters(in: match.range, with: replacement) }
         }
         return String(output)
+    }
+
+    // Large alternations try thousands of literals at every boundary. For ASCII
+    // keys we can probe the existing map by first byte and distinct length,
+    // longest first. Bound the work per position even for very long aliases.
+    private static func indexLengths(_ keys: [String]) -> [[Int]]? {
+        guard keys.count >= 256 else { return nil }
+        var lengths = [[Int]](repeating: [], count: 128)
+        for key in keys {
+            let bytes = key.utf8
+            guard bytes.count <= 128, bytes.allSatisfy({ $0 < 128 }), let first = bytes.first else { return nil }
+            let index = Int(first)
+            if lengths[index].last == bytes.count { continue }
+            // A hash lookup costs more than a failed literal comparison. Keep
+            // ICU when many different lengths share an initial (e.g. !, !!, …).
+            guard lengths[index].count < keys.count / 64 else { return nil }
+            lengths[index].append(bytes.count)
+        }
+        return lengths
+    }
+
+    private func applyASCII(to text: String, lengths: [[Int]]) -> String {
+        // Only ASCII reaches here, so UTF-8 and UTF-16 offsets agree and the
+        // regex's letter/number/mark/underscore class reduces to [a-z0-9_].
+        let bytes = Array(text.lowercased().utf8)
+        func isWord(_ byte: UInt8) -> Bool {
+            (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) ||
+                (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) || byte == UInt8(ascii: "_")
+        }
+        let input = text as NSString
+        var output = ""
+        var copied = 0
+        var start = 0
+        scan: while start < bytes.count {
+            if start == 0 || !isWord(bytes[start - 1]) {
+                for length in lengths[Int(bytes[start])] {
+                    let end = start + length
+                    guard end <= bytes.count, end == bytes.count || !isWord(bytes[end]) else { continue }
+                    let key = String(decoding: bytes[start..<end], as: UTF8.self)
+                    guard let replacement = literals[key] else { continue }
+                    output += input.substring(with: NSRange(location: copied, length: start - copied))
+                    output += replacement
+                    copied = end
+                    start = end
+                    continue scan
+                }
+            }
+            start += 1
+        }
+        guard copied > 0 else { return text }
+        output += input.substring(from: copied)
+        return output
     }
 }
 
