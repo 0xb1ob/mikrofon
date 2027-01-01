@@ -31,7 +31,7 @@ final class Vocabulary {
 
     private static func asciiEntry(_ row: Substring, includeSpoken: Bool) -> (String, String?) {
         // After splitting lines, only space and tab remain in whitespacesAndNewlines.
-        func trimmed(_ slice: ArraySlice<UInt8>) -> String {
+        func trimmed(_ slice: Slice<UnsafeBufferPointer<UInt8>>) -> String {
             var bytes = slice
             let space = UInt8(ascii: " "), tab = UInt8(ascii: "\t")
             while bytes.first == space || bytes.first == tab { bytes = bytes.dropFirst() }
@@ -39,15 +39,29 @@ final class Vocabulary {
             return String(decoding: bytes, as: UTF8.self)
         }
 
-        let bytes = Array(row.utf8)
-        var spoken: String?
-        var start = 0
-        // As with components(separatedBy:), only the first and last fields matter.
-        for i in bytes.indices.dropFirst() where bytes[i] == UInt8(ascii: ">") && bytes[i - 1] == UInt8(ascii: "-") {
-            if includeSpoken && start == 0 { spoken = trimmed(bytes[..<(i - 1)]) }
-            start = i + 1
+        func split(_ bytes: UnsafeBufferPointer<UInt8>) -> (String, String?) {
+            var spoken: String?
+            var start = 0
+            // Only the first and last fields matter, even with mixed separators.
+            for i in bytes.indices {
+                let width: Int
+                if bytes[i] == UInt8(ascii: "-"), i + 1 < bytes.count, bytes[i + 1] == UInt8(ascii: ">") {
+                    width = 2
+                } else if bytes[i] == 0xE2 {
+                    // parse admits just one non-ASCII scalar, → (E2 86 92).
+                    width = 3
+                } else {
+                    continue
+                }
+                if includeSpoken && start == 0 { spoken = trimmed(bytes[..<i]) }
+                start = i + width
+            }
+            return (trimmed(bytes[start...]), spoken)
         }
-        return (trimmed(bytes[start...]), spoken)
+
+        // Borrow native UTF-8. For noncontiguous strings, copy only this row.
+        return row.utf8.withContiguousStorageIfAvailable(split)
+            ?? Array(row.utf8).withUnsafeBufferPointer(split)
     }
 
     private static func eligible(_ word: String, ascii: Bool) -> Bool {
@@ -63,18 +77,20 @@ final class Vocabulary {
         // String.split materializes every row, even when only the prefix is needed.
         var remaining = source[...]
         while !remaining.isEmpty {
-            // LF, VT, FF and CR are the ASCII newlines. On any non-ASCII byte
-            // let Swift find the boundary for the entire row. dropFirst consumes CRLF together.
-            let bytes = remaining.utf8
-            let stop = bytes.firstIndex { $0 >= 0x80 || (0x0A...0x0D).contains($0) } ?? bytes.endIndex
-            let ascii = stop == bytes.endIndex || bytes[stop] < 0x80
-            let end = ascii ? stop : remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
+            // LF, VT, FF and CR end a row. The → separator leaves the fields
+            // ASCII. Any other non-ASCII scalar needs the full Unicode path.
+            let scalars = remaining.unicodeScalars
+            let stop = scalars.firstIndex {
+                $0.isASCII ? (0x0A...0x0D).contains($0.value) : $0 != "→"
+            } ?? scalars.endIndex
+            let asciiFields = stop == scalars.endIndex || scalars[stop].isASCII
+            let end = asciiFields ? stop : remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
             let row = remaining[..<end]
-            remaining = remaining[end...].dropFirst()
+            remaining = remaining[end...].dropFirst() // Consumes CRLF together.
             guard !row.isEmpty else { continue }
             let word: String
             var spoken: String?
-            if ascii {
+            if asciiFields {
                 (word, spoken) = asciiEntry(row, includeSpoken: local != nil)
             } else {
                 let pair = String(row).replacingOccurrences(of: "→", with: "->").components(separatedBy: "->")
@@ -82,7 +98,7 @@ final class Vocabulary {
                 if local != nil && pair.count > 1 { spoken = pair.first?.trimmed }
             }
             guard !word.isEmpty else { continue }
-            if words.count < 100, eligible(word, ascii: ascii), seen.insert(word).inserted { words.append(word) }
+            if words.count < 100, eligible(word, ascii: asciiFields), seen.insert(word).inserted { words.append(word) }
             if local == nil && words.count == 100 { break }
             local?(word, spoken)
         }
