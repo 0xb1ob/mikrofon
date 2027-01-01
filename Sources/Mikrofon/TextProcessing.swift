@@ -120,8 +120,9 @@ final class Vocabulary {
 
     func apply(to text: String) -> String {
         guard let matcher else { return text }
-        if let asciiLengths, text.utf8.allSatisfy({ $0 < 128 }) {
-            return applyASCII(to: text, lengths: asciiLengths)
+        if let asciiLengths {
+            if text.utf8.allSatisfy({ $0 < 128 }) { return applyASCII(to: text, lengths: asciiLengths) }
+            if let result = applyPunctuated(to: text, lengths: asciiLengths) { return result }
         }
         let input = text as NSString
         let matches = matcher.matches(in: text, range: NSRange(location: 0, length: input.length))
@@ -151,6 +152,24 @@ final class Vocabulary {
             lengths[index].append(bytes.count)
         }
         return lengths
+    }
+
+    // These marks are outside the regex's word class and cannot occur in an
+    // ASCII key. Check the whole transcript before processing any runs.
+    private func applyPunctuated(to text: String, lengths: [[Int]]) -> String? {
+        let scalars = text.unicodeScalars
+        guard scalars.allSatisfy({ $0.isASCII || "‘’“”–—".unicodeScalars.contains($0) }) else { return nil }
+
+        // Keep byte offsets local to ASCII runs and copy each separator verbatim.
+        var start = scalars.startIndex
+        var output = ""
+        for i in scalars.indices where !scalars[i].isASCII {
+            if start < i { output += applyASCII(to: String(scalars[start..<i]), lengths: lengths) }
+            output.unicodeScalars.append(scalars[i])
+            start = scalars.index(after: i)
+        }
+        if start < scalars.endIndex { output += applyASCII(to: String(scalars[start...]), lengths: lengths) }
+        return output
     }
 
     private func applyASCII(to text: String, lengths: [[Int]]) -> String {
