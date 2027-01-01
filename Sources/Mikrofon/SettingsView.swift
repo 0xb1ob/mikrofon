@@ -235,13 +235,14 @@ struct SettingsView: View {
                 }
         }
         VStack(alignment: .leading, spacing: 8) {
+            let rows = Self.dictionaryRowCount(app.settings.dictionary)
             HStack {
                 Text("Custom words").fontWeight(.medium)
                 Spacer()
-                Text("\(Self.dictionaryRowCount(app.settings.dictionary)) entries")
+                Text("\(rows) entries")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Editor(text: $app.settings.dictionary).frame(height: 220)
+            CustomWordsEditor(text: $app.settings.dictionary, rows: rows).frame(height: 220)
                 .accessibilityLabel("Custom words")
             Hint("One spelling per line. Use “git hub → GitHub” for a fixed replacement. The first 100 eligible spellings guide recognition. All replacements run locally.")
         }
