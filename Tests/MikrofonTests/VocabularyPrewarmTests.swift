@@ -18,8 +18,8 @@ final class VocabularyPrewarmTests: XCTestCase {
             _ = active.compiled()
         }
 
-        let demanded = await Vocabulary.prepared(b)
-        XCTAssertEqual(demanded.apply(to: "alias"), "Other")
+        let demanded: Vocabulary? = await Vocabulary.prepared(b)
+        XCTAssertEqual(demanded?.apply(to: "alias"), "Other")
         XCTAssertTrue(demanded === Vocabulary.compiled(b))
     }
 
